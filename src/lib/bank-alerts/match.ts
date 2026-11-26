@@ -152,6 +152,22 @@ export function matchCategory(title: string, rows: CategoryRow[]): CategoryMatch
   return { kind: "NONE", suggestions: scored.slice(0, 4).map((s) => s.row) };
 }
 
+/**
+ * A first guess at the category from the payee's name ("SWIGGY LIMITED" →
+ * Takeaway, "SRI MURUGAN PETROL BUNK" → Fuel), for the form to start with.
+ * Only a word from the everyday list above counts, so a person's name never
+ * lands on a category by a loose prefix or typo match.
+ */
+export function categoryFromPayee(payee: string | null, rows: CategoryRow[]): CategoryRow | null {
+  if (!payee) return null;
+  for (const word of norm(payee).split(" ")) {
+    if (!SYNONYMS[word]) continue;
+    const m = matchCategory(word, rows);
+    if (m.kind === "MATCH") return m.category;
+  }
+  return null;
+}
+
 export type ContactRow = {
   id: string;
   name: string;

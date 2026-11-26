@@ -1,3 +1,5 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+
 /**
  * Minimal Telegram Bot API client.
  *
@@ -6,7 +8,10 @@
  * exercised locally with no bot and nothing leaving the machine.
  */
 
-export type InlineButton = { text: string; callback_data: string };
+export type InlineButton =
+  | { text: string; callback_data: string }
+  // Opens a Mini App (an HTTPS page) inside Telegram. Private chats only.
+  | { text: string; web_app: { url: string } };
 export type Keyboard = InlineButton[][];
 
 type TgResult<T> = { ok: true; result: T } | { ok: false; description?: string; error_code?: number };
@@ -27,9 +32,67 @@ export function telegramConfigured(): boolean {
   return !!process.env.TELEGRAM_BOT_TOKEN;
 }
 
+/**
+ * Public HTTPS base the Fill-in Mini App is served from. Telegram refuses
+ * web_app buttons on anything but https, so without one the button is left
+ * off and replies stay text-only.
+ */
+export function miniAppBaseUrl(): string | null {
+  const vercel = process.env.VERCEL_PROJECT_PRODUCTION_URL;
+  const candidates = [
+    process.env.TELEGRAM_MINI_APP_URL,
+    process.env.APP_BASE_URL,
+    process.env.AUTH_URL,
+    vercel ? `https://${vercel}` : undefined,
+  ];
+  const hit = candidates.find((u) => u && u.startsWith("https://"));
+  return hit ? hit.replace(/\/+$/, "") : null;
+}
+
+/**
+ * Check Mini App launch data (Telegram.WebApp.initData) against the bot
+ * token, per core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app.
+ * Returns the Telegram user id, or null when the data is forged or stale.
+ */
+export function verifyInitData(initData: string, maxAgeSeconds = 24 * 3600): { userId: string } | null {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token || !initData) return null;
+  const params = new URLSearchParams(initData);
+  const hash = params.get("hash");
+  if (!hash || !/^[0-9a-f]{64}$/.test(hash)) return null;
+  const secret = createHmac("sha256", "WebAppData").update(token).digest();
+  const check = (exclude: string[]) =>
+    [...params.entries()]
+      .filter(([k]) => !exclude.includes(k))
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([k, v]) => `${k}=${v}`)
+      .join("\n");
+  const expected = Buffer.from(hash, "hex");
+  // Newer clients add a `signature` field; it is part of the signed data,
+  // but accept the string without it too so either client generation works.
+  const ok = [["hash"], ["hash", "signature"]].some((ex) => {
+    const got = createHmac("sha256", secret).update(check(ex)).digest();
+    return got.length === expected.length && timingSafeEqual(got, expected);
+  });
+  if (!ok) return null;
+  const authDate = Number(params.get("auth_date"));
+  if (!Number.isFinite(authDate) || Date.now() / 1000 - authDate > maxAgeSeconds) return null;
+  try {
+    const user = JSON.parse(params.get("user") ?? "null") as { id?: number } | null;
+    return user?.id ? { userId: String(user.id) } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Without a token — or with TELEGRAM_DRY_RUN=1 — messages are logged, not sent. */
+function dryRun(): boolean {
+  return !process.env.TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_DRY_RUN === "1";
+}
+
 async function call<T>(method: string, payload: Record<string, unknown>): Promise<T> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
-  if (!token) {
+  if (!token || dryRun()) {
     console.info(`[telegram:dry-run] ${method}`, JSON.stringify(payload));
     if (method === "sendMessage") return { message_id: ++dryRunMessageId } as T;
     return true as T;

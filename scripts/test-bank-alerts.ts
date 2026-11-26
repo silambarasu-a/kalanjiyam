@@ -10,7 +10,9 @@
 import assert from "node:assert/strict";
 import { parseAlert, parseBankDate, type ParsedTransaction } from "../src/lib/bank-alerts/parse";
 import { allocateShares, parseReply, type ReplyMember } from "../src/lib/bank-alerts/reply";
-import { matchCategory, matchContact } from "../src/lib/bank-alerts/match";
+import { categoryFromPayee, matchCategory, matchContact } from "../src/lib/bank-alerts/match";
+import { verifyInitData } from "../src/lib/bank-alerts/telegram";
+import { createHmac } from "node:crypto";
 
 let passed = 0;
 function test(name: string, fn: () => void) {
@@ -261,6 +263,17 @@ test("category matching", () => {
   assert.equal(matchCategory("zzzz", cats).kind === "NONE" && (matchCategory("zzzz", cats) as { suggestions: unknown[] }).suggestions.length, 0);
 });
 
+test("category guessed from the payee", () => {
+  const g = (payee: string | null) => categoryFromPayee(payee, cats)?.id ?? null;
+  assert.equal(g("SWIGGY LIMITED"), "9");
+  assert.equal(g("Sri Murugan Petrol Bunk"), "1");
+  assert.equal(g("UBER INDIA SYSTEMS"), "8");
+  // A person's name, or a word that only looks like a category, guesses nothing.
+  assert.equal(g("RAVI KUMAR"), null);
+  assert.equal(g("Fuelmart Traders"), null);
+  assert.equal(g(null), null);
+});
+
 const contacts = [
   { id: "a", name: "Ravi", relationship: null },
   { id: "b", name: "Ravi Kumar", relationship: "Friend" },
@@ -276,6 +289,37 @@ test("contact matching", () => {
   assert.equal((r("amma") as { contact: { id: string } }).contact.id, "c");
   assert.equal(r("kumar").kind, "AMBIGUOUS");
   assert.equal(r("nobody").kind, "NONE");
+});
+
+// ── Mini App launch data ─────────────────────────────────────────────────
+function signInitData(token: string, fields: Record<string, string>, signed = Object.keys(fields)) {
+  const check = signed
+    .sort()
+    .map((k) => `${k}=${fields[k]}`)
+    .join("\n");
+  const secret = createHmac("sha256", "WebAppData").update(token).digest();
+  const hash = createHmac("sha256", secret).update(check).digest("hex");
+  return new URLSearchParams({ ...fields, hash }).toString();
+}
+
+test("Mini App initData verification", () => {
+  process.env.TELEGRAM_BOT_TOKEN = "123456:TEST-token";
+  const now = String(Math.floor(Date.now() / 1000));
+  const fields = { auth_date: now, query_id: "AAE1", user: JSON.stringify({ id: 555000111, first_name: "T" }) };
+  assert.deepEqual(verifyInitData(signInitData("123456:TEST-token", fields)), { userId: "555000111" });
+  // With a signature field, signed either way
+  const withSig = { ...fields, signature: "abc" };
+  assert.ok(verifyInitData(signInitData("123456:TEST-token", withSig)));
+  assert.ok(verifyInitData(signInitData("123456:TEST-token", withSig, Object.keys(fields))));
+  // Wrong token, tampered user, stale
+  assert.equal(verifyInitData(signInitData("999:other", fields)), null);
+  const good = new URLSearchParams(signInitData("123456:TEST-token", fields));
+  good.set("user", JSON.stringify({ id: 1, first_name: "X" }));
+  assert.equal(verifyInitData(good.toString()), null);
+  const stale = { ...fields, auth_date: String(Number(now) - 3 * 86400) };
+  assert.equal(verifyInitData(signInitData("123456:TEST-token", stale)), null);
+  assert.equal(verifyInitData(""), null);
+  delete process.env.TELEGRAM_BOT_TOKEN;
 });
 
 console.log(`✓ ${passed} bank-alert checks passed`);

@@ -43,7 +43,7 @@ fi
 # Node: prefer nvm's Node 26 (the repo's version), else whatever is on PATH.
 NODE=""
 for candidate in "$HOME"/.nvm/versions/node/v26*/bin/node(N) "$(command -v node 2>/dev/null)"; do
-  [[ -x "$candidate" ]] && NODE="$candidate"
+  if [[ -x "$candidate" ]]; then NODE="$candidate"; break; fi
 done
 [[ -n "$NODE" ]] || { echo "Node.js not found." >&2; exit 1; }
 
@@ -52,7 +52,7 @@ mkdir -p "$SUPPORT" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 if [[ -n "$URL" || ! -f "$SUPPORT/config.json" ]]; then
   [[ -n "$URL" ]] || { echo "--url is required on first install" >&2; exit 64; }
   (( ${#MAILBOXES} )) || MAILBOXES=("iCloud/Transaction" "iCloud/INBOX")
-  URL="$URL" MAILBOXES="${(j:\n:)MAILBOXES}" "$NODE" -e '
+  URL="$URL" MAILBOXES="${(F)MAILBOXES}" "$NODE" -e '
     const boxes = process.env.MAILBOXES.split("\n").filter(Boolean).map((s) => {
       const i = s.indexOf("/");
       return { account: s.slice(0, i), name: s.slice(i + 1) };

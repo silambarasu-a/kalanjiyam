@@ -52,6 +52,10 @@ function run(argv) {
       errors.push(mbCfg.account + "/" + mbCfg.name + ": " + e);
       continue;
     }
+    if (boxes.length === 0) {
+      errors.push("mailbox not found: " + mbCfg.account + "/" + mbCfg.name);
+      continue;
+    }
     for (var x = 0; x < boxes.length; x++) {
       var spec = boxes[x].messages.whose({ dateReceived: { _greaterThan: since } });
       var ids, senders, subjects, dates, messageIds;
