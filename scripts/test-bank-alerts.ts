@@ -12,6 +12,7 @@ import { parseAlert, parseBankDate, type ParsedTransaction } from "../src/lib/ba
 import { allocateShares, parseReply, type ReplyMember } from "../src/lib/bank-alerts/reply";
 import { categoryFromPayee, matchCategory, matchContact } from "../src/lib/bank-alerts/match";
 import { verifyInitData } from "../src/lib/bank-alerts/telegram";
+import { findPairs, hintFromPayee, nameWords, walletPhrase, type InsightAlert } from "../src/lib/bank-alerts/insights";
 import { createHmac } from "node:crypto";
 
 let passed = 0;
@@ -272,6 +273,51 @@ test("category guessed from the payee", () => {
   assert.equal(g("RAVI KUMAR"), null);
   assert.equal(g("Fuelmart Traders"), null);
   assert.equal(g(null), null);
+});
+
+test("alert pairs: transfers and reversals", () => {
+  const t0 = new Date("2026-11-27T02:10:00Z").getTime();
+  const at = (min: number) => new Date(t0 + min * 60_000);
+  const a = (id: string, direction: "DEBIT" | "CREDIT", amount: number, accountId: string | null, min: number, cardId: string | null = null): InsightAlert =>
+    ({ id, direction, amount, accountId, cardId, counterparty: null, at: at(min) });
+  const pairs = findPairs([
+    a("out", "DEBIT", 10000, "hdfc", 0),
+    a("in", "CREDIT", 10000, "idfc", 1),
+    a("fail", "DEBIT", 299, "icici", 0),
+    a("back", "CREDIT", 299, "icici", 12),
+    a("lonely", "CREDIT", 450, "hdfc", 5),
+    a("cardspend", "DEBIT", 450, "hdfc-cc", 0, "card1"),
+    a("late", "CREDIT", 777, "idfc", 60 * 72),
+    a("early", "DEBIT", 777, "hdfc", 0),
+  ]);
+  assert.deepEqual(pairs.get("out"), { pairId: "in", kind: "transfer" });
+  assert.deepEqual(pairs.get("in"), { pairId: "out", kind: "transfer" });
+  assert.deepEqual(pairs.get("fail"), { pairId: "back", kind: "reversal" });
+  // A card spend is never half of a transfer; three days apart is too far.
+  assert.equal(pairs.get("lonely"), undefined);
+  assert.equal(pairs.get("cardspend"), undefined);
+  assert.equal(pairs.get("late"), undefined);
+  // The closest credit wins when two could fit.
+  const two = findPairs([a("d", "DEBIT", 500, "x", 0), a("c1", "CREDIT", 500, "y", 300), a("c2", "CREDIT", 500, "z", 2)]);
+  assert.equal(two.get("d")?.pairId, "c2");
+});
+
+test("hints from the payee", () => {
+  const ctx = { ownNames: nameWords("Silambarasu A"), walletNames: ["Amazon Pay Wallet"].map(walletPhrase) };
+  const h = (direction: "DEBIT" | "CREDIT", counterparty: string) => hintFromPayee({ direction, counterparty }, ctx);
+  assert.equal(h("DEBIT", "CRED Club"), "card");
+  assert.equal(h("DEBIT", "ZERODHA BROKING LTD"), "broker");
+  assert.equal(h("CREDIT", "Zerodha Broking"), "broker");
+  assert.equal(h("DEBIT", "ICCL"), "invest");
+  assert.equal(h("DEBIT", "HDFC LTD EMI"), "loan");
+  assert.equal(h("DEBIT", "AIRTEL PREPAID"), "bill");
+  assert.equal(h("DEBIT", "AMAZON PAY INDIA"), "wallet");
+  assert.equal(h("DEBIT", "SILAMBARASU A"), "transfer");
+  assert.equal(h("CREDIT", "SILAMBARASU A"), "transfer");
+  // Ordinary shops and people get no hint; "pay" alone is not a wallet.
+  assert.equal(h("DEBIT", "SWIGGY LIMITED"), null);
+  assert.equal(h("DEBIT", "GOOGLE PAY MERCHANT"), null);
+  assert.equal(h("CREDIT", "CRED Club"), null);
 });
 
 const contacts = [

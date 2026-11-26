@@ -16,6 +16,7 @@ const PROTECTED_PAGE_PREFIXES = [
   "/accounts",
   "/cards",
   "/transactions",
+  "/bank-alerts",
   "/transfers",
   "/farm",
   "/crops",

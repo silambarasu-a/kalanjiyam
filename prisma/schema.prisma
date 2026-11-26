@@ -2895,6 +2895,9 @@ enum BankAlertStatus {
   DUPLICATE
   // From a bank and mentions money, but no parser rule matched.
   UNPARSED
+  // The user says the books already hold it (entered by hand, a transfer
+  // recorded elsewhere…); transactionId links the entry when they picked one.
+  ALREADY_RECORDED
 }
 
 enum BankAlertDirection {
@@ -2985,6 +2988,10 @@ model BankAlert {
   // buttons carry an index into these instead of the ids themselves.
   sourceOptions     String[]            @default([])
   categoryOptions   String[]            @default([])
+  // Why it was skipped (SKIP_REASONS in the bank-alerts page), when it was.
+  skipReason        String?
+  // When it left "needs action" (recorded, linked, skipped); null while open.
+  resolvedAt        DateTime?
   transactionId     String?             @unique
   transaction       Transaction?        @relation(fields: [transactionId], references: [id], onDelete: SetNull)
   createdAt         DateTime            @default(now())

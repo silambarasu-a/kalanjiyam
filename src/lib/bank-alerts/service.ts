@@ -29,6 +29,7 @@ import {
 import { resolveFarmParentCategoryIds } from "@/lib/farm-categories";
 import { checkTransactionEditAllowed } from "@/lib/transaction-edit-lock";
 import {
+  BANK_LABEL,
   describeSource,
   istDate,
   parseAlert,
@@ -39,7 +40,13 @@ import {
 } from "./parse";
 import { allocateShares, parseReply, REPLY_HELP, type ReplyMember } from "./reply";
 import { categoryFromPayee, categoryLabel, matchCategory, matchContact, norm, type CategoryRow } from "./match";
+import { findPairs, hintFromPayee, nameWords, walletPhrase, type HintKind, type InsightAlert, type Pair } from "./insights";
+import { SKIP_REASONS, type SkipReason } from "./labels";
 import * as tg from "./telegram";
+import { transferCreateSchema } from "@/lib/validators-domain";
+import { createTransfer, TransferError } from "@/lib/transfer-service";
+import { BrokerageError } from "@/lib/brokerage-wallet";
+import { isForeignWallet } from "@/lib/brokerage";
 
 // ── tokens ───────────────────────────────────────────────────────────────
 
@@ -85,7 +92,7 @@ function ymdToDate(ymd: string): Date {
 
 // ── actor: the linked user, as the permission helpers see a session ───
 
-type Actor = {
+export type Actor = {
   userId: string;
   userName: string;
   workspaceId: string;
@@ -95,7 +102,7 @@ type Actor = {
   session: Parameters<typeof canAccessRecord>[0];
 };
 
-async function loadActor(conn: { userId: string; workspaceId: string }): Promise<Actor | null> {
+export async function loadActor(conn: { userId: string; workspaceId: string }): Promise<Actor | null> {
   const m = await prisma.workspaceMember.findUnique({
     where: { workspaceId_userId: { workspaceId: conn.workspaceId, userId: conn.userId } },
     select: {
@@ -404,6 +411,7 @@ const alertInclude = {
   transaction: {
     select: {
       description: true,
+      type: true,
       category: { select: { name: true, parent: { select: { name: true } } } },
       splits: {
         select: { amount: true, isRecoverable: true, contact: { select: { name: true } } },
@@ -474,18 +482,26 @@ async function renderAlert(a: AlertWithView): Promise<{ html: string; keyboard: 
     const t = a.transaction;
     const cat = t.category
       ? categoryLabel({ id: "", name: t.category.name, parentName: t.category.parent?.name ?? null })
-      : "no category";
+      : t.type === "TRANSFER"
+        ? "Transfer"
+        : "no category";
     lines.push("", `✅ <b>Recorded</b> · ${esc(cat)} · “${esc(t.description)}”`);
     if (t.splits.length) lines.push(`👥 ${splitSummary(t.splits)}`);
   } else if (a.status === BankAlertStatus.RECORDED) {
     lines.push("", "✅ Recorded (the transaction has since been deleted)");
+  } else if (a.status === BankAlertStatus.ALREADY_RECORDED) {
+    lines.push(
+      "",
+      a.transaction ? `☑️ <b>Already recorded</b> · “${esc(a.transaction.description)}”` : "☑️ <b>Already recorded</b>",
+    );
   } else if (a.status === BankAlertStatus.SKIPPED) {
-    lines.push("", "⏭ Skipped");
+    const why = a.skipReason && a.skipReason in SKIP_REASONS ? SKIP_REASONS[a.skipReason as SkipReason] : null;
+    lines.push("", why ? `⏭ Skipped · ${esc(why)}` : "⏭ Skipped");
   } else if (a.status === BankAlertStatus.DUPLICATE) {
     lines.push("", `🔁 ${esc(a.note ?? "Looks already recorded")}`);
     keyboard.push([
       { text: "📝 Record anyway", callback_data: `rec:${a.id}` },
-      { text: "👍 OK", callback_data: `ok:${a.id}` },
+      { text: "👍 Yes, it's recorded", callback_data: `ok:${a.id}` },
     ]);
   }
   return { html: lines.join("\n"), keyboard };
@@ -715,7 +731,7 @@ async function resolveMembers(actor: Actor, total: number, members: ReplyMember[
     .map((s) => ({ contactId: ids.get(s.member)!, amount: s.amount, isRecoverable: s.member.owes }));
 }
 
-type Conn = { id: string; userId: string; workspaceId: string; telegramChatId: string | null };
+export type Conn = { id: string; userId: string; workspaceId: string; telegramChatId: string | null };
 
 type Prepared = {
   actor: Actor;
@@ -818,7 +834,7 @@ async function writeRecord(
     // text reply racing must not record the same money twice.
     const claimed = await tx.bankAlert.updateMany({
       where: { id: alert.id, status: BankAlertStatus.PENDING },
-      data: { status: BankAlertStatus.RECORDED },
+      data: { status: BankAlertStatus.RECORDED, resolvedAt: new Date() },
     });
     if (claimed.count !== 1) throw new ReplyError("This alert has already been handled.");
 
@@ -1037,7 +1053,40 @@ export async function formView(conn: Conn, alertId: string) {
       : Promise.resolve([]),
   ]);
   const prefill = await formPrefill(conn, a, categories);
+  const [targets, cards, insight] = await Promise.all([
+    transferTargetOptions(actor),
+    creditCardOptions(actor),
+    alertInsight(conn, actor, a),
+  ]);
+  const ownKey = a.accountId ? `account:${a.accountId}` : null;
+  const pairAccount = insight.pair?.kind === "transfer" ? insight.pair.alert.accountId : null;
+  const hintTarget =
+    insight.hint === "broker"
+      ? targets.find((t) => t.kind === "BROKERAGE")
+      : insight.hint === "wallet"
+        ? targets.find((t) => t.kind === "WALLET" && !!insight.walletMatch && walletPhrase(t.label) === insight.walletMatch)
+        : undefined;
+  const transferLike =
+    insight.pair?.kind === "transfer" || insight.hint === "transfer" || insight.hint === "broker" || insight.hint === "wallet";
   return {
+    record: {
+      defaultKind: insight.hint === "card" && type === "EXPENSE" && !a.cardId ? "card" : transferLike ? "transfer" : "expense",
+      targets: targets.filter((t) => t.key !== ownKey).map(({ key, label, group }) => ({ key, label, group })),
+      suggestedTarget: pairAccount ? `account:${pairAccount}` : (hintTarget?.key ?? null),
+      cards,
+      canCardPay: type === "EXPENSE" && !a.cardId,
+      pair:
+        insight.pair?.kind === "transfer"
+          ? {
+              id: insight.pair.alert.id,
+              amount: Number(insight.pair.alert.amount),
+              label: `${insight.pair.alert.direction === "CREDIT" ? "+" : "−"}${inr(Number(insight.pair.alert.amount))} ${
+                insight.pair.alert.direction === "CREDIT" ? "into" : "from"
+              } ${insight.pair.alert.account?.name ?? insight.pair.alert.sourceLabel}`,
+              accountKey: insight.pair.alert.accountId ? `account:${insight.pair.alert.accountId}` : null,
+            }
+          : null,
+    },
     alert: {
       id: a.id,
       status: a.status,
@@ -1081,6 +1130,14 @@ export type FormSubmit =
   | {
       action: "record";
       source: string;
+      /** What it is: a plain expense / income (default), or money moved. */
+      kind?: "expense" | "transfer" | "card";
+      /** Transfer: the account on the other side ("account:<id>"). */
+      other?: string;
+      /** Card payment: the credit card paid. */
+      cardId?: string;
+      /** The paired alert on the other side, closed with this one. */
+      closePairId?: string;
       /** Edited in the form; the alert's own amount and date when left out. */
       amount?: number;
       date?: string;
@@ -1140,6 +1197,9 @@ export async function formSubmit(conn: Conn, alertId: string, body: FormSubmit):
       throw new FormError("Pick a valid date.");
     }
   }
+  if (body.kind === "transfer" || body.kind === "card") {
+    return recordTransfer(conn, prep, body, date);
+  }
 
   let category: CategoryRow | null = null;
   if (body.categoryId) {
@@ -1189,14 +1249,18 @@ export async function formSubmit(conn: Conn, alertId: string, body: FormSubmit):
 
 // ── skip / source / category actions (shared by Telegram and the app) ───
 
-export async function skipAlert(alertId: string, connectionId: string): Promise<boolean> {
+export async function skipAlert(
+  alertId: string,
+  connectionId: string,
+  reason: SkipReason | null = null,
+): Promise<boolean> {
   const r = await prisma.bankAlert.updateMany({
     where: {
       id: alertId,
       connectionId,
       status: { in: [BankAlertStatus.PENDING, BankAlertStatus.DUPLICATE, BankAlertStatus.UNPARSED] },
     },
-    data: { status: BankAlertStatus.SKIPPED },
+    data: { status: BankAlertStatus.SKIPPED, skipReason: reason, resolvedAt: new Date() },
   });
   if (r.count === 1) await pushAlert(alertId).catch((e) => console.warn("[bank-alerts] refresh failed", e));
   return r.count === 1;
@@ -1503,12 +1567,586 @@ async function handleCallback(cq: tg.TgCallbackQuery): Promise<void> {
     toast = r.count ? "OK — now reply with the details" : "Already handled";
     if (r.count) await pushAlert(alertId);
   } else if (action === "ok") {
-    toast = "Left as is";
-    const a = await loadAlert(alertId);
-    if (a && cq.message && chatId) {
-      const view = await renderAlert(a);
-      await tg.editMessage(chatId, cq.message.message_id, view.html, []).catch(() => {});
-    }
+    // "Yes, it's recorded": link it to the entry that made it a duplicate.
+    const r = await markAlreadyRecorded(conn, alertId, "auto");
+    toast = "error" in r ? r.error : r.linked ? "Linked to the existing entry" : "Marked as already recorded";
   }
   await tg.answerCallback(cq.id, toast.slice(0, 190));
+}
+
+// ── beyond expenses: transfers and card bill payments ───────────────────
+
+const OPEN_STATUSES: BankAlertStatus[] = [BankAlertStatus.PENDING, BankAlertStatus.DUPLICATE, BankAlertStatus.UNPARSED];
+
+type TargetOption = { key: string; label: string; group: string; kind: string };
+
+/** Accounts money can move to or from in a transfer (rupee ones: a foreign wallet needs its own figure). */
+async function transferTargetOptions(actor: Actor): Promise<TargetOption[]> {
+  const visible = visibilityFilter(actor.session, actor.ownOnly);
+  const accounts = await prisma.account.findMany({
+    where: {
+      workspaceId: actor.workspaceId,
+      active: true,
+      kind: { in: ["BANK", "WALLET", "CASH", "BROKERAGE"] },
+      ...visible,
+    },
+    select: { id: true, name: true, kind: true, currency: true },
+    orderBy: { name: "asc" },
+  });
+  const GROUP: Record<string, string> = {
+    BANK: "Bank accounts",
+    WALLET: "Wallets",
+    CASH: "Cash",
+    BROKERAGE: "Brokerage wallets",
+  };
+  return accounts
+    .filter((a) => !isForeignWallet(a))
+    .map((a) => ({ key: `account:${a.id}`, label: a.name, group: GROUP[a.kind] ?? "Other", kind: a.kind }));
+}
+
+async function creditCardOptions(actor: Actor): Promise<Array<{ id: string; label: string }>> {
+  const cards = await prisma.card.findMany({
+    where: {
+      workspaceId: actor.workspaceId,
+      active: true,
+      kind: "CREDIT",
+      accountId: { not: null },
+      ...visibilityFilter(actor.session, actor.ownOnly),
+    },
+    select: { id: true, name: true, last4: true },
+    orderBy: { name: "asc" },
+  });
+  return cards.map((c) => ({ id: c.id, label: `${c.name}${c.last4 ? ` ••${c.last4}` : ""}` }));
+}
+
+const insightSelect = {
+  id: true,
+  status: true,
+  direction: true,
+  amount: true,
+  accountId: true,
+  cardId: true,
+  counterparty: true,
+  receivedAt: true,
+  bank: true,
+  instrument: true,
+  last4: true,
+  sender: true,
+  account: { select: { name: true } },
+} satisfies Prisma.BankAlertSelect;
+
+type InsightRow = Prisma.BankAlertGetPayload<{ select: typeof insightSelect }>;
+
+export function toInsight(r: Pick<InsightRow, "id" | "direction" | "amount" | "accountId" | "cardId" | "counterparty" | "receivedAt">): InsightAlert {
+  return {
+    id: r.id,
+    direction: r.direction,
+    amount: r.amount == null ? null : Number(r.amount),
+    accountId: r.accountId,
+    cardId: r.cardId,
+    counterparty: r.counterparty,
+    at: r.receivedAt,
+  };
+}
+
+export function sourceLabelOf(r: { bank: string | null; instrument: string | null; last4: string | null; sender: string }): string {
+  if (!r.bank) return r.sender;
+  // An email no rule could read names its bank, not an account or card.
+  if (!r.instrument) return `${BANK_LABEL[r.bank as BankCode] ?? r.bank} email`;
+  return describeSource({ bank: r.bank as BankCode, instrument: r.instrument as Instrument, last4: r.last4 });
+}
+
+/** Words that tell a transfer to yourself, and your wallets' names, for hintFromPayee. */
+export async function hintContext(actor: { userName: string; workspaceId: string }) {
+  const wallets = await prisma.account.findMany({
+    where: { workspaceId: actor.workspaceId, kind: "WALLET", active: true },
+    select: { name: true },
+  });
+  return {
+    ownNames: nameWords(actor.userName),
+    walletNames: wallets.map((w) => walletPhrase(w.name)).filter((w) => w.length >= 3),
+  };
+}
+
+/** The open alert this one pairs with, and what its payee suggests. */
+async function alertInsight(
+  conn: Conn,
+  actor: Actor,
+  a: Pick<InsightRow, "id" | "status" | "direction" | "amount" | "accountId" | "cardId" | "counterparty" | "receivedAt">,
+): Promise<{
+  hint: HintKind | null;
+  walletMatch: string | null;
+  pair: (Pair & { alert: InsightRow & { sourceLabel: string } }) | null;
+}> {
+  const ctx = await hintContext(actor);
+  const hint = hintFromPayee(a, ctx);
+  const party = ` ${norm(a.counterparty ?? "")} `;
+  const walletMatch = hint === "wallet" ? (ctx.walletNames.find((w) => party.includes(` ${w} `)) ?? null) : null;
+  const open = a.status === BankAlertStatus.PENDING || a.status === BankAlertStatus.DUPLICATE;
+  if (!open || !a.direction || a.amount == null) return { hint, walletMatch, pair: null };
+  const DAY = 86_400_000;
+  const near = await prisma.bankAlert.findMany({
+    where: {
+      connectionId: conn.id,
+      id: { not: a.id },
+      status: { in: [BankAlertStatus.PENDING, BankAlertStatus.DUPLICATE] },
+      amount: a.amount,
+      receivedAt: { gte: new Date(a.receivedAt.getTime() - 3 * DAY), lte: new Date(a.receivedAt.getTime() + 3 * DAY) },
+    },
+    select: insightSelect,
+  });
+  const p = findPairs([toInsight(a), ...near.map(toInsight)]).get(a.id);
+  const other = p ? near.find((n) => n.id === p.pairId) : undefined;
+  return {
+    hint,
+    walletMatch,
+    pair: p && other ? { ...p, alert: { ...other, sourceLabel: sourceLabelOf(other) } } : null,
+  };
+}
+
+type RecordBody = Extract<FormSubmit, { action: "record" }>;
+
+/**
+ * Record an alert as money moved between the user's own accounts — a
+ * transfer, or a credit card bill paid from a bank account — through the
+ * same createTransfer the Transfers page uses. The alert links to its own
+ * leg; a paired alert on the other account links to the other leg and
+ * closes in the same database transaction.
+ */
+async function recordTransfer(
+  conn: Conn,
+  prep: Prepared,
+  body: RecordBody,
+  date: Date | undefined,
+): Promise<{ status: string; message: string }> {
+  const { actor, alert } = prep;
+  if (!checkRoutePermission(actor.session, "transfers", "write").allowed) {
+    throw new FormError("You don't have access to record transfers in this workspace.", 403);
+  }
+  const own = prep.accountId;
+  if (!own) throw new FormError("Pick the account for this alert first.");
+  const debit = alert.direction === "DEBIT";
+
+  let other: string;
+  let what = "transfer";
+  let defaultNote: string | undefined;
+  if (body.kind === "card") {
+    if (!debit || alert.cardId) {
+      throw new FormError("A card bill is paid from a bank account — record this one as a transfer or an expense.");
+    }
+    const card = await prisma.card.findUnique({
+      where: { id: body.cardId ?? "" },
+      select: {
+        id: true,
+        name: true,
+        kind: true,
+        active: true,
+        workspaceId: true,
+        accountId: true,
+        ownerUserId: true,
+        sharedWithUserIds: true,
+      },
+    });
+    if (
+      !card ||
+      !card.active ||
+      card.kind !== "CREDIT" ||
+      !card.accountId ||
+      card.workspaceId !== actor.workspaceId ||
+      !canAccessRecord(actor.session, card)
+    ) {
+      throw new FormError("Pick the credit card you paid.");
+    }
+    other = card.accountId;
+    what = "card bill payment";
+    defaultNote = `${card.name} bill payment`;
+  } else {
+    const m = body.other?.match(/^account:([0-9a-f-]{36})$/);
+    if (!m) throw new FormError(debit ? "Pick the account the money went to." : "Pick the account the money came from.");
+    other = m[1];
+  }
+  if (other === own) throw new FormError("Pick a different account for the other side.");
+
+  // The paired alert closes only when it is the other side of this very transfer.
+  let pairId: string | null = null;
+  if (body.closePairId) {
+    const p = await prisma.bankAlert.findUnique({
+      where: { id: body.closePairId },
+      select: { id: true, connectionId: true, status: true, direction: true, amount: true, accountId: true, cardId: true },
+    });
+    const fits =
+      !!p &&
+      p.connectionId === conn.id &&
+      (p.status === BankAlertStatus.PENDING || p.status === BankAlertStatus.DUPLICATE) &&
+      p.direction !== alert.direction &&
+      Number(p.amount) === Number(alert.amount) &&
+      p.accountId === other &&
+      !p.cardId;
+    if (!fits) {
+      throw new FormError("The other alert isn't the other side of this transfer any more — untick it, or pick its account.", 409);
+    }
+    pairId = p!.id;
+  }
+
+  const parsed = transferCreateSchema.safeParse({
+    fromAccountId: debit ? own : other,
+    toAccountId: debit ? other : own,
+    amount: prep.amount,
+    date: (date ?? alertDate(alert)).toISOString().slice(0, 10),
+    notes: body.description.trim() || defaultNote,
+  });
+  if (!parsed.success) throw new FormError(parsed.error.issues[0]?.message ?? "That transfer isn't valid.");
+
+  const now = new Date();
+  try {
+    await createTransfer(
+      { workspaceId: actor.workspaceId, userId: actor.userId },
+      actor.session,
+      parsed.data,
+      async (tx, r) => {
+        const claimed = await tx.bankAlert.updateMany({
+          where: { id: alert.id, status: BankAlertStatus.PENDING },
+          data: {
+            status: BankAlertStatus.RECORDED,
+            transactionId: debit ? r.fromLegId : r.toLegId,
+            resolvedAt: now,
+            note: null,
+          },
+        });
+        if (claimed.count !== 1) throw new ReplyError("This alert has already been handled.");
+        if (pairId) {
+          const c = await tx.bankAlert.updateMany({
+            where: { id: pairId, status: { in: [BankAlertStatus.PENDING, BankAlertStatus.DUPLICATE] } },
+            data: {
+              status: BankAlertStatus.RECORDED,
+              transactionId: debit ? r.toLegId : r.fromLegId,
+              resolvedAt: now,
+              note: null,
+            },
+          });
+          if (c.count !== 1) throw new ReplyError("The other alert was handled meanwhile.");
+        }
+      },
+    );
+  } catch (e) {
+    if (e instanceof ReplyError) throw new FormError(e.message, 409);
+    if (e instanceof TransferError || e instanceof BrokerageError) {
+      throw new FormError(e.message, e.status === 403 ? 403 : e.status === 404 ? 404 : 400);
+    }
+    throw e;
+  }
+
+  for (const id of [alert.id, pairId]) {
+    if (id) await pushAlert(id).catch((e) => console.warn("[bank-alerts] refresh failed", e));
+  }
+  const message = `Recorded as a ${what}${pairId ? " · both alerts closed" : ""}`;
+  if (conn.telegramChatId) {
+    await tg
+      .sendMessage(conn.telegramChatId, `✅ ${esc(message)} · ${inr(prep.amount)}`, {
+        replyTo: alert.telegramMessageId ?? undefined,
+      })
+      .catch((e) => console.warn("[bank-alerts] confirmation failed", e));
+  }
+  return { status: "RECORDED", message };
+}
+
+// ── already in the books, skip, move back: the bank-alerts page ─────────
+
+/** The signed-in user's connection in their active workspace. */
+export async function connectionForUser(workspaceId: string, userId: string) {
+  return prisma.bankAlertConnection.findUnique({ where: { workspaceId_userId: { workspaceId, userId } } });
+}
+
+/** For a member who sees only their own records: the entries they may link to. */
+async function visibleTxnFilter(actor: Actor): Promise<Prisma.TransactionWhereInput> {
+  if (!actor.ownOnly) return {};
+  const visible = visibilityFilter(actor.session, true);
+  const [accounts, cards] = await Promise.all([
+    prisma.account.findMany({ where: { workspaceId: actor.workspaceId, ...visible }, select: { id: true } }),
+    prisma.card.findMany({ where: { workspaceId: actor.workspaceId, ...visible }, select: { id: true } }),
+  ]);
+  return {
+    OR: [
+      { userId: actor.userId },
+      { accountId: { in: accounts.map((a) => a.id) } },
+      { cardId: { in: cards.map((c) => c.id) } },
+    ],
+  };
+}
+
+export type Candidate = {
+  id: string;
+  description: string;
+  date: string;
+  amount: number;
+  what: string;
+  place: string | null;
+  /** Same amount on the alert's own account or card, within 3 days. */
+  strong: boolean;
+};
+
+/** Entries the alert may already be recorded as, best first. With `query`, a search instead. */
+export async function findCandidates(
+  actor: Actor,
+  alert: { id: string; amount: Prisma.Decimal | null; direction: string | null; accountId: string | null; cardId: string | null; occurredOn: Date | null; receivedAt: Date },
+  query?: string,
+): Promise<Candidate[]> {
+  const DAY = 86_400_000;
+  const on = alertDate(alert);
+  const where: Prisma.TransactionWhereInput = {
+    workspaceId: actor.workspaceId,
+    bankAlert: null,
+    ...(await visibleTxnFilter(actor)),
+  };
+  const q = query?.trim();
+  if (q) {
+    const n = Number(q.replace(/[₹,\s]/g, ""));
+    where.AND = [
+      {
+        OR: [
+          { description: { contains: q, mode: "insensitive" } },
+          ...(Number.isFinite(n) && n > 0 ? [{ amount: n }] : []),
+        ],
+      },
+      { date: { gte: new Date(on.getTime() - 90 * DAY), lte: new Date(on.getTime() + 30 * DAY) } },
+    ];
+  } else {
+    if (alert.amount == null) return [];
+    where.amount = alert.amount;
+    where.date = { gte: new Date(on.getTime() - 7 * DAY), lte: new Date(on.getTime() + 7 * DAY) };
+  }
+  const rows = await prisma.transaction.findMany({
+    where,
+    select: {
+      id: true,
+      description: true,
+      date: true,
+      amount: true,
+      type: true,
+      investmentAction: true,
+      accountId: true,
+      cardId: true,
+      account: { select: { name: true } },
+      card: { select: { name: true } },
+      category: { select: { name: true, parent: { select: { name: true } } } },
+      transfer: {
+        select: {
+          fromAccountId: true,
+          toAccountId: true,
+          fromAccount: { select: { name: true } },
+          toAccount: { select: { name: true } },
+          fromContact: { select: { name: true } },
+          toContact: { select: { name: true } },
+        },
+      },
+    },
+    orderBy: { date: "desc" },
+    take: 30,
+  });
+  const out: Array<Candidate & { gap: number }> = [];
+  for (const r of rows) {
+    const leg = r.transfer ? (r.transfer.fromAccountId === r.accountId ? "out" : "in") : null;
+    const moneyOut = leg ? leg === "out" : r.type === "EXPENSE" || (r.type === "INVESTMENT" && r.investmentAction !== "SELL");
+    if (alert.direction === "DEBIT" && !moneyOut) continue;
+    if (alert.direction === "CREDIT" && moneyOut) continue;
+    const t = r.transfer;
+    const what = t
+      ? `Transfer · ${t.fromAccount?.name ?? t.fromContact?.name ?? "?"} → ${t.toAccount?.name ?? t.toContact?.name ?? "?"}`
+      : r.category
+        ? categoryLabel({ id: "", name: r.category.name, parentName: r.category.parent?.name ?? null })
+        : r.type === "INVESTMENT"
+          ? "Investment"
+          : r.type === "INCOME"
+            ? "Income"
+            : "No category";
+    const gap = Math.abs(r.date.getTime() - on.getTime()) / DAY;
+    const sameSource = (!!alert.cardId && r.cardId === alert.cardId) || (!alert.cardId && !!alert.accountId && r.accountId === alert.accountId);
+    out.push({
+      id: r.id,
+      description: r.description,
+      date: r.date.toISOString(),
+      amount: Number(r.amount),
+      what,
+      place: r.card?.name ?? r.account?.name ?? null,
+      strong: sameSource && gap <= 3 && alert.amount != null && Number(r.amount) === Number(alert.amount),
+      gap,
+    });
+  }
+  out.sort((a, b) => Number(b.strong) - Number(a.strong) || a.gap - b.gap);
+  return out.slice(0, 8).map((c) => ({ id: c.id, description: c.description, date: c.date, amount: c.amount, what: c.what, place: c.place, strong: c.strong }));
+}
+
+/**
+ * The books already hold this alert. `link` is the entry it belongs to,
+ * null for none, or "auto": the one clear match if there is exactly one
+ * (`used` keeps a batch from linking two alerts to the same entry).
+ */
+export async function markAlreadyRecorded(
+  conn: Conn,
+  alertId: string,
+  link: string | null | "auto",
+  used: Set<string> = new Set(),
+): Promise<{ ok: true; linked: boolean } | { error: string }> {
+  const actor = await loadActor(conn);
+  if (!actor) return { error: "You can no longer record transactions in this workspace." };
+  const alert = await prisma.bankAlert.findUnique({ where: { id: alertId } });
+  if (!alert || alert.connectionId !== conn.id) return { error: "Alert not found." };
+  if (!OPEN_STATUSES.includes(alert.status)) return { error: "This alert has already been handled." };
+
+  let txnId: string | null = null;
+  if (link === "auto") {
+    const fresh = (await findCandidates(actor, alert)).filter((c) => !used.has(c.id));
+    const strong = fresh.filter((c) => c.strong);
+    if (strong.length === 1) txnId = strong[0].id;
+    else if (strong.length === 0 && fresh.length === 1 && alert.status === BankAlertStatus.DUPLICATE) txnId = fresh[0].id;
+  } else if (link) {
+    const t = await prisma.transaction.findFirst({
+      where: { id: link, workspaceId: actor.workspaceId, ...(await visibleTxnFilter(actor)) },
+      select: { bankAlert: { select: { id: true } } },
+    });
+    if (!t) return { error: "That entry wasn't found." };
+    if (t.bankAlert) return { error: "That entry is already linked to another alert." };
+    txnId = link;
+  }
+  if (txnId) used.add(txnId);
+  try {
+    const r = await prisma.bankAlert.updateMany({
+      where: { id: alertId, status: { in: OPEN_STATUSES } },
+      data: { status: BankAlertStatus.ALREADY_RECORDED, transactionId: txnId, resolvedAt: new Date(), note: null },
+    });
+    if (r.count !== 1) return { error: "This alert has already been handled." };
+  } catch (e) {
+    if ((e as { code?: string }).code === "P2002") return { error: "That entry is already linked to another alert." };
+    throw e;
+  }
+  await pushAlert(alertId).catch((e) => console.warn("[bank-alerts] refresh failed", e));
+  return { ok: true, linked: !!txnId };
+}
+
+export type MoveTarget = "PENDING" | "DUPLICATE" | "UNPARSED" | "IGNORED";
+
+/**
+ * Bring an alert back to "needs action" — after a skip, an "already
+ * recorded", a wrong "ignored", or a recorded transaction deleted in the
+ * app — or, for an undo, to the exact status it had (`to`).
+ */
+export async function moveBack(
+  conn: Conn,
+  alertId: string,
+  to?: MoveTarget,
+): Promise<{ ok: true; status: BankAlertStatus } | { error: string }> {
+  const actor = await loadActor(conn);
+  if (!actor) return { error: "You can no longer record transactions in this workspace." };
+  const alert = await prisma.bankAlert.findUnique({ where: { id: alertId } });
+  if (!alert || alert.connectionId !== conn.id) return { error: "Alert not found." };
+  const from = alert.status;
+  const movable =
+    from === BankAlertStatus.SKIPPED ||
+    from === BankAlertStatus.ALREADY_RECORDED ||
+    from === BankAlertStatus.IGNORED ||
+    (from === BankAlertStatus.RECORDED && !alert.transactionId) ||
+    (from === BankAlertStatus.UNPARSED && to === "IGNORED");
+  if (!movable) {
+    return {
+      error: from === BankAlertStatus.RECORDED ? "It's recorded — delete the transaction first to bring it back." : "It's already waiting for a decision.",
+    };
+  }
+  const parsed = alert.amount != null && !!alert.direction;
+  let target: BankAlertStatus =
+    to === "IGNORED" ? BankAlertStatus.IGNORED : to === "UNPARSED" || !parsed ? BankAlertStatus.UNPARSED : BankAlertStatus.PENDING;
+  let note = to === "IGNORED" || to === "UNPARSED" ? alert.note : null;
+  if (target === BankAlertStatus.PENDING && (alert.accountId || alert.cardId)) {
+    const dup = await findDuplicate(
+      actor.workspaceId,
+      { accountId: alert.accountId, cardId: alert.cardId },
+      {
+        amount: Number(alert.amount),
+        direction: alert.direction!,
+        occurredOn: alert.occurredOn?.toISOString().slice(0, 10) ?? null,
+      } as ParsedTransaction,
+    );
+    if (dup) {
+      target = BankAlertStatus.DUPLICATE;
+      note = dup;
+    }
+  }
+  const r = await prisma.bankAlert.updateMany({
+    where: { id: alertId, status: from, ...(from === BankAlertStatus.RECORDED ? { transactionId: null } : {}) },
+    data: { status: target, note, transactionId: null, skipReason: null, resolvedAt: null },
+  });
+  if (r.count !== 1) return { error: "It changed meanwhile — refresh and try again." };
+  if (target === BankAlertStatus.PENDING || target === BankAlertStatus.DUPLICATE || alert.telegramMessageId) {
+    await pushAlert(alertId).catch((e) => console.warn("[bank-alerts] refresh failed", e));
+  }
+  return { ok: true, status: target };
+}
+
+export type BulkResult = { id: string; ok: boolean; error?: string; linked?: boolean };
+
+/** Telegram takes about one message a second to a chat; stay under it. */
+const RESEND_GAP_MS = 350;
+export const RESEND_MAX = 20;
+
+/**
+ * One action over many alerts. Each alert is handled on its own, so one
+ * that changed meanwhile (say, recorded on Telegram) is reported and the
+ * rest go ahead. `undo` holds what each changed alert was, for an Undo.
+ */
+export async function bulkAct(
+  conn: Conn,
+  action: "skip" | "already" | "resend" | "restore" | "undo",
+  ids: string[],
+  opts: { reason?: SkipReason | null; to?: Record<string, MoveTarget> } = {},
+): Promise<{ results: BulkResult[]; undo: Array<{ id: string; to: MoveTarget }> }> {
+  const rows = await prisma.bankAlert.findMany({
+    where: { id: { in: ids }, connectionId: conn.id },
+    select: { id: true, status: true },
+  });
+  const before = new Map(rows.map((r) => [r.id, r.status]));
+  const results: BulkResult[] = [];
+  const undo: Array<{ id: string; to: MoveTarget }> = [];
+  const used = new Set<string>();
+  let sent = 0;
+  for (const id of ids) {
+    const was = before.get(id);
+    if (!was) {
+      results.push({ id, ok: false, error: "Alert not found." });
+      continue;
+    }
+    const undoTo: MoveTarget | null =
+      was === BankAlertStatus.PENDING || was === BankAlertStatus.DUPLICATE || was === BankAlertStatus.UNPARSED ? was : null;
+    if (action === "skip") {
+      const ok = await skipAlert(id, conn.id, opts.reason ?? null);
+      results.push(ok ? { id, ok } : { id, ok, error: "Already handled." });
+      if (ok && undoTo) undo.push({ id, to: undoTo });
+    } else if (action === "already") {
+      const r = await markAlreadyRecorded(conn, id, "auto", used);
+      results.push("error" in r ? { id, ok: false, error: r.error } : { id, ok: true, linked: r.linked });
+      if (!("error" in r) && undoTo) undo.push({ id, to: undoTo });
+    } else if (action === "resend") {
+      if (!conn.telegramChatId) {
+        results.push({ id, ok: false, error: "Telegram isn't connected." });
+      } else if (was === BankAlertStatus.UNPARSED) {
+        results.push({ id, ok: false, error: "An email that couldn't be read isn't sent to Telegram." });
+      } else if (was !== BankAlertStatus.PENDING && was !== BankAlertStatus.DUPLICATE) {
+        results.push({ id, ok: false, error: "Only alerts still waiting for a decision can be resent." });
+      } else if (sent >= RESEND_MAX) {
+        results.push({ id, ok: false, error: `At most ${RESEND_MAX} at a time.` });
+      } else {
+        if (sent > 0) await new Promise((r) => setTimeout(r, RESEND_GAP_MS));
+        sent++;
+        try {
+          await resendAlert(id);
+          results.push({ id, ok: true });
+        } catch (e) {
+          console.warn("[bank-alerts] resend failed", e);
+          results.push({ id, ok: false, error: "Telegram didn't take it — try again in a minute." });
+        }
+      }
+    } else {
+      const r = await moveBack(conn, id, action === "undo" ? opts.to?.[id] : undefined);
+      results.push("error" in r ? { id, ok: false, error: r.error } : { id, ok: true });
+    }
+  }
+  return { results, undo };
 }

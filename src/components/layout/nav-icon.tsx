@@ -1,4 +1,5 @@
 import {
+  MailCheck,
   LayoutDashboard,
   ArrowLeftRight,
   ArrowRightLeft,
@@ -34,6 +35,7 @@ const MAP: Record<IconName, React.ComponentType<{ className?: string }>> = {
   dashboard: LayoutDashboard,
   transactions: ArrowLeftRight,
   transfers: ArrowRightLeft,
+  "bank-alerts": MailCheck,
   accounts: Wallet,
   cards: CreditCard,
   categories: Tags,

@@ -16,6 +16,7 @@ export type IconName =
   | "dashboard"
   | "transactions"
   | "transfers"
+  | "bank-alerts"
   | "accounts"
   | "cards"
   | "categories"
@@ -51,6 +52,7 @@ export const NAV_GROUPS: NavGroup[] = [
     label: "Money",
     items: [
       { label: "Transactions", href: "/transactions", feature: "transactions", icon: "transactions" },
+      { label: "Bank alerts", href: "/bank-alerts", feature: "transactions", icon: "bank-alerts" },
       { label: "Transfers", href: "/transfers", feature: "transfers", icon: "transfers" },
       { label: "Subscriptions", href: "/subscriptions", feature: "subscriptions", icon: "subscriptions" },
       { label: "Bills", href: "/bills", feature: "bills", icon: "bills" },

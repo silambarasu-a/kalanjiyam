@@ -1,5 +1,4 @@
 import { NextResponse } from "next/server";
-import { z } from "zod";
 import {
   connectionForTelegramUser,
   FormError,
@@ -7,6 +6,7 @@ import {
   formView,
 } from "@/lib/bank-alerts/service";
 import { verifyInitData } from "@/lib/bank-alerts/telegram";
+import { formSubmitSchema } from "@/lib/bank-alerts/form-schema";
 
 /**
  * The Fill-in Mini App's API. There is no NextAuth session inside Telegram:
@@ -38,33 +38,11 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   }
 }
 
-const submitSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("skip") }),
-  z.object({
-    action: z.literal("record"),
-    source: z.string().regex(/^(account|card):[0-9a-f-]{36}$/, "Pick an account or card"),
-    amount: z.number().finite().positive("Enter an amount more than ₹0").max(1e10).optional(),
-    date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Pick a valid date").optional(),
-    categoryId: z.string().uuid().nullable(),
-    description: z.string().max(200),
-    splits: z
-      .array(
-        z.object({
-          contactId: z.string().uuid(),
-          amount: z.number().finite().nonnegative(),
-          isRecoverable: z.boolean(),
-        }),
-      )
-      .max(50),
-    recordAnyway: z.boolean().optional(),
-  }),
-]);
-
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
   try {
     const conn = await connectionFrom(request);
     const { id } = await context.params;
-    const parsed = submitSchema.safeParse(await request.json().catch(() => null));
+    const parsed = formSubmitSchema.safeParse(await request.json().catch(() => null));
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0]?.message ?? "Invalid request" }, { status: 400 });
     }
