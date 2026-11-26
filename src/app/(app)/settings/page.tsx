@@ -21,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { formatDate } from "@/lib/utils";
 import { fetcher } from "@/lib/swr-fetcher";
+import { BankAlertsCard } from "@/components/bank-alerts/bank-alerts-card";
 
 type Profile = {
   id: string;
@@ -57,6 +58,7 @@ export default function ProfilePage() {
           <IdentityCard profile={data} />
           <PasswordCard />
           <EmailNotificationsCard />
+          <BankAlertsCard />
           <WorkspacesCard profile={data} />
         </>
       )}

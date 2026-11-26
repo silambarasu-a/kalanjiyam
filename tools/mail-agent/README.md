@@ -1,0 +1,93 @@
+# Bank alerts → Telegram → Kalanjiyam
+
+Bank alert emails in Apple Mail become transactions after you answer them in
+Telegram.
+
+```
+Apple Mail ──(agent.mjs, every 2 min)──▶ POST /api/bank-alerts/ingest
+                                          │ parse · match account/card · dedupe
+                                          ▼
+                              Telegram bot message ──▶ you reply
+                                          │  title | description | members
+                                          ▼
+                              POST /api/telegram/webhook ──▶ Transaction
+```
+
+Nothing is recorded until you reply. Unanswered alerts stay pending: `/pending`
+in the bot lists them, and Settings → Bank alerts shows them too.
+
+## Replying
+
+Reply to the alert (swipe left on it) with `title | description | members`:
+
+| Part | Meaning |
+| --- | --- |
+| title | Picks the category — `Fuel`, `Grocery`, `Vehicle › Fuel`, also everyday words like `petrol`, `swiggy`, `EB`. No match → recorded uncategorised, with the closest categories as buttons. |
+| description | The transaction's text. Optional — the payee from the email is used instead. |
+| members | Contacts, comma separated. `Amma` = tagged only, nothing owed. `Ravi owes` (or `Ravi*`) = their share is owed back to you. `Ravi 300`, `Amma 40%` = a set share. `me` = your own share in an equal split. |
+
+```
+Fuel | Bike full tank
+Dining | Dinner at Anjappar | me, Ravi owes, Kumar owes      → ⅓ each, Ravi and Kumar owe theirs
+Grocery | Weekly vegetables | Amma                           → all of it tagged to Amma
+Medical | Pharmacy | Appa 300, Amma 200 owes                 → the rest stays yours, untagged
+skip                                                         → transfers, card bill payments…
+```
+
+Members without `me` split the whole amount between them, like the
+transaction dialog's equal split. Members only apply to debits.
+
+The first alert from a new account asks which account or card it is (buttons);
+the answer is remembered. Cards resolve on their own when their last 4 digits
+are saved on the card, and bank accounts when the account name contains the
+digits the bank shows (e.g. "HDFC Savings 8697").
+
+An alert that matches a transaction already in the books (same account,
+amount, ±3 days — e.g. one you entered by hand or one autopay posts) arrives
+as "Already recorded?" with a **Record anyway** button.
+
+## What it reads
+
+`fetch-mail.js` reads the configured mailboxes (default `iCloud/Transaction`
+and `iCloud/INBOX`) and keeps only senders from these domains: hdfcbank.bank.in,
+hdfcbank.net, icici.bank.in, idfcfirstbank.com, canarabank.com, rbl.bank.in,
+cityunionbank.in. Nothing else leaves the Mac. Mail is only read, never changed.
+
+Parsed formats are in `src/lib/bank-alerts/parse.ts`; run
+`npx tsx scripts/test-bank-alerts.ts` after changing them. A bank email that
+mentions money but matches no rule is kept as "Couldn't read" and announced in
+Telegram, so a new format is noticed rather than lost.
+
+## Setup
+
+1. **Bot** — in Telegram, talk to @BotFather → `/newbot`. Keep the token and
+   the bot's username.
+2. **Server env** (Vercel → Settings → Environment Variables, and `.env`
+   locally):
+   ```
+   TELEGRAM_BOT_TOKEN=123456:ABC…
+   TELEGRAM_BOT_USERNAME=YourBotName
+   TELEGRAM_WEBHOOK_SECRET=$(openssl rand -hex 32)
+   ```
+   Redeploy, then apply the `20261127090000_bank_alerts` migration.
+3. **Webhook** — once, from the repo:
+   ```
+   TELEGRAM_BOT_TOKEN=… TELEGRAM_WEBHOOK_SECRET=… \
+     node scripts/telegram-webhook.mjs set https://enkalanjiyam.vercel.app
+   ```
+4. **Connect** — Kalanjiyam → Settings → Bank alerts → **Connect Telegram**,
+   then tap Start in the bot.
+5. **Agent** — same card → **Generate token**, then on the Mac:
+   ```
+   tools/mail-agent/install.sh --url https://enkalanjiyam.vercel.app --token kja_…
+   ```
+   It starts with mail arriving after the install (`--backfill 6h` to include
+   a few hours before). The first run asks macOS whether node may control
+   Mail — allow it. Check it with `node tools/mail-agent/agent.mjs --dry-run`.
+
+Logs: `~/Library/Logs/kalanjiyam-mail-agent.log`. Remove with
+`tools/mail-agent/install.sh --uninstall`.
+
+The agent only runs while the Mac is awake with Mail signed in; it re-reads
+the last 48 hours on every run, so alerts that arrive while it sleeps are
+picked up when it wakes.
