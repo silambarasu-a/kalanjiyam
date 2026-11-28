@@ -206,3 +206,31 @@ export function matchContact(input: string, rows: ContactRow[]): ContactMatch {
     ? { kind: "MATCH", contact: top[0] }
     : { kind: "AMBIGUOUS", candidates: top };
 }
+
+/**
+ * The contact a payment went to or came from, read off the payee
+ * ("RAMESH KUMAR S" → Ramesh Kumar, "ramesh.k@okaxis" → Ramesh): every word
+ * of the contact's name, or else their first name, appears as a whole word
+ * in the payee. Short names (under four letters) and ties match nothing —
+ * a wrong guess here would move money to the wrong person's balance.
+ */
+export function contactFromPayee<T extends { id: string; name: string }>(payee: string | null, rows: T[]): T | null {
+  if (!payee || payee.includes("*")) return null;
+  const words = new Set(norm(payee).split(" "));
+  const full = rows.filter((r) => {
+    const parts = norm(r.name).split(" ").filter(Boolean);
+    return parts.length > 0 && parts.join("").length >= 4 && parts.every((p) => words.has(p));
+  });
+  if (full.length) {
+    // "Ramesh Kumar" over "Ramesh" when the payee carries both words.
+    const size = (r: T) => norm(r.name).split(" ").length;
+    const most = Math.max(...full.map(size));
+    const best = full.filter((r) => size(r) === most);
+    return best.length === 1 ? best[0] : null;
+  }
+  const first = rows.filter((r) => {
+    const f = norm(r.name).split(" ")[0] ?? "";
+    return f.length >= 4 && words.has(f);
+  });
+  return first.length === 1 ? first[0] : null;
+}

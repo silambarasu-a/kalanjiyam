@@ -10,8 +10,9 @@
 import assert from "node:assert/strict";
 import { parseAlert, parseBankDate, type ParsedTransaction } from "../src/lib/bank-alerts/parse";
 import { allocateShares, parseReply, type ReplyMember } from "../src/lib/bank-alerts/reply";
-import { categoryFromPayee, matchCategory, matchContact } from "../src/lib/bank-alerts/match";
+import { categoryFromPayee, contactFromPayee, matchCategory, matchContact } from "../src/lib/bank-alerts/match";
 import { verifyInitData } from "../src/lib/bank-alerts/telegram";
+import { cardPostingAccount } from "../src/lib/bank-alerts/funds";
 import { findPairs, hintFromPayee, nameWords, walletPhrase, type InsightAlert } from "../src/lib/bank-alerts/insights";
 import { createHmac } from "node:crypto";
 
@@ -366,6 +367,33 @@ test("Mini App initData verification", () => {
   assert.equal(verifyInitData(signInitData("123456:TEST-token", stale)), null);
   assert.equal(verifyInitData(""), null);
   delete process.env.TELEGRAM_BOT_TOKEN;
+});
+
+test("contact read off the payee", () => {
+  const people = [
+    { id: "1", name: "Ramesh Kumar" },
+    { id: "2", name: "Ramesh" },
+    { id: "3", name: "Priya" },
+    { id: "4", name: "Anu" },
+    { id: "5", name: "Murugan S" },
+    { id: "6", name: "Murugan K" },
+  ];
+  assert.equal(contactFromPayee("RAMESH KUMAR S", people)?.id, "1"); // the fuller name wins
+  assert.equal(contactFromPayee("Mr RAMESH", people)?.id, "2");
+  assert.equal(contactFromPayee("priya.v@okaxis", people)?.id, "3");
+  assert.equal(contactFromPayee("ANU STORES", people), null); // under four letters
+  assert.equal(contactFromPayee("SRI MURUGAN PETROL BUNK", people), null); // two Murugans
+  assert.equal(contactFromPayee("****9663@cub", people), null); // masked
+  assert.equal(contactFromPayee(null, people), null);
+  assert.equal(contactFromPayee("SWIGGY LIMITED", people), null);
+});
+
+test("which account a card's money moves through", () => {
+  assert.equal(cardPostingAccount({ kind: "CREDIT", accountId: "cc", parentAccountId: null }), "cc");
+  assert.equal(cardPostingAccount({ kind: "DEBIT", accountId: null, parentAccountId: "bank" }), "bank");
+  assert.equal(cardPostingAccount({ kind: "DEBIT", accountId: "own", parentAccountId: "bank" }), "own");
+  assert.equal(cardPostingAccount({ kind: "DEBIT", accountId: null, parentAccountId: null }), null);
+  assert.equal(cardPostingAccount({ kind: "CREDIT", accountId: null, parentAccountId: "bank" }), null);
 });
 
 console.log(`✓ ${passed} bank-alert checks passed`);

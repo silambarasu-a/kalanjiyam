@@ -16,6 +16,7 @@ import { prisma } from "@/lib/prisma";
 import {
   type BankAlertDirection,
   BankAlertStatus,
+  MemberChargeDirection,
   MemberChargeStatus,
   MemberChargeType,
   type Prisma,
@@ -39,14 +40,27 @@ import {
   type ParsedTransaction,
 } from "./parse";
 import { allocateShares, parseReply, REPLY_HELP, type ReplyMember } from "./reply";
-import { categoryFromPayee, categoryLabel, matchCategory, matchContact, norm, type CategoryRow } from "./match";
+import {
+  categoryFromPayee,
+  categoryLabel,
+  contactFromPayee,
+  matchCategory,
+  matchContact,
+  norm,
+  type CategoryRow,
+} from "./match";
+import { cardPostingAccount, contactBalances, fundingView, mapLimit, shortfall, UNLINKED_DEBIT_CARD } from "./funds";
 import { findPairs, hintFromPayee, nameWords, walletPhrase, type HintKind, type InsightAlert, type Pair } from "./insights";
 import { SKIP_REASONS, type SkipReason } from "./labels";
 import * as tg from "./telegram";
 import { transferCreateSchema } from "@/lib/validators-domain";
 import { createTransfer, TransferError } from "@/lib/transfer-service";
 import { BrokerageError } from "@/lib/brokerage-wallet";
-import { isForeignWallet } from "@/lib/brokerage";
+import { settleContactCharges, SettleError } from "@/lib/contact-settle";
+import { isChargeOverSettleViolation, isContactAdvanceViolation, CHARGE_OVERSETTLE_MESSAGE, CONTACT_ADVANCE_MESSAGE } from "@/lib/contact-settle-guards";
+import { formatINR } from "@/lib/utils";
+import { computeAccountBalance } from "@/lib/account-balance";
+import { computeAccountAvailableLimit } from "@/lib/card-available-limit";
 
 // ── tokens ───────────────────────────────────────────────────────────────
 
@@ -178,10 +192,14 @@ async function resolveSource(
   const key = sourceKeyOf(p);
   const saved = await prisma.bankAlertSource.findUnique({
     where: { connectionId_sourceKey: { connectionId, sourceKey: key } },
-    select: { accountId: true, cardId: true, card: { select: { accountId: true } } },
+    select: {
+      accountId: true,
+      cardId: true,
+      card: { select: { kind: true, accountId: true, parentAccountId: true } },
+    },
   });
   if (saved) {
-    if (saved.cardId) return { cardId: saved.cardId, accountId: saved.card?.accountId ?? null };
+    if (saved.cardId) return { cardId: saved.cardId, accountId: saved.card ? cardPostingAccount(saved.card) : null };
     if (saved.accountId) return { accountId: saved.accountId, cardId: null };
   }
   const visible = visibilityFilter(actor.session, actor.ownOnly);
@@ -196,13 +214,15 @@ async function resolveSource(
         ...(p.instrument === "DEBIT_CARD" ? { kind: "DEBIT" } : {}),
         ...visible,
       },
-      select: { id: true, accountId: true, ownerUserId: true, ownerContactId: true },
+      select: { id: true, kind: true, accountId: true, parentAccountId: true, ownerUserId: true, ownerContactId: true },
       take: 5,
     });
-    const card = ownPick(cards, actor.userId);
+    // A debit card with no bank account behind it can't take a posting;
+    // its bank account (found below) can.
+    const card = ownPick(cards.filter((c) => cardPostingAccount(c)), actor.userId);
     if (card) {
       await rememberSource(connectionId, key, { cardId: card.id });
-      return { cardId: card.id, accountId: card.accountId };
+      return { cardId: card.id, accountId: cardPostingAccount(card) };
     }
   }
 
@@ -248,7 +268,7 @@ async function sourceOptionsFor(actor: Actor, instrument: string | null): Promis
   const [cards, accounts] = await Promise.all([
     prisma.card.findMany({
       where: { workspaceId: actor.workspaceId, active: true, ...visible },
-      select: { id: true, name: true, kind: true, last4: true },
+      select: { id: true, name: true, kind: true, last4: true, accountId: true, parentAccountId: true },
       orderBy: { name: "asc" },
     }),
     prisma.account.findMany({
@@ -258,6 +278,7 @@ async function sourceOptionsFor(actor: Actor, instrument: string | null): Promis
     }),
   ]);
   const cardOpts = cards
+    .filter((c) => cardPostingAccount(c))
     .filter((c) =>
       instrument === "CREDIT_CARD" ? c.kind === "CREDIT" : instrument === "DEBIT_CARD" ? c.kind === "DEBIT" : true,
     )
@@ -269,57 +290,39 @@ async function sourceOptionsFor(actor: Actor, instrument: string | null): Promis
   return ordered.slice(0, 12);
 }
 
-/**
- * Every place money can come from or go to, for the form's dropdown. Names
- * that repeat ("HDFC Bank · Salary" twice) carry their owner to tell them apart.
- */
-async function allSourceOptions(actor: Actor): Promise<SourceOption[]> {
-  const visible = visibilityFilter(actor.session, actor.ownOnly);
-  const owner = {
-    ownerUser: { select: { name: true } },
-    ownerContact: { select: { name: true } },
-  } as const;
-  const [cards, accounts] = await Promise.all([
-    prisma.card.findMany({
-      where: { workspaceId: actor.workspaceId, active: true, ...visible },
-      select: { id: true, name: true, kind: true, last4: true, ...owner },
-      orderBy: { name: "asc" },
-    }),
-    prisma.account.findMany({
-      where: { workspaceId: actor.workspaceId, active: true, kind: { in: ["BANK", "WALLET", "CASH"] }, ...visible },
-      select: { id: true, name: true, kind: true, ...owner },
-      orderBy: { name: "asc" },
-    }),
-  ]);
-  const seen = new Map<string, number>();
-  for (const n of [...cards, ...accounts].map((r) => r.name)) seen.set(n, (seen.get(n) ?? 0) + 1);
-  const who = (r: { name: string; ownerUser: { name: string } | null; ownerContact: { name: string } | null }) =>
-    (seen.get(r.name) ?? 0) > 1 ? ` (${r.ownerContact?.name ?? r.ownerUser?.name ?? "shared"})` : "";
-  return [
-    ...accounts.map((a) => ({ key: `account:${a.id}`, label: `${a.name}${who(a)}`, group: a.kind === "BANK" ? "Bank accounts" : a.kind === "CASH" ? "Cash" : "Wallets" })),
-    ...cards.map((c) => ({
-      key: `card:${c.id}`,
-      label: `${c.name}${c.last4 ? ` ••${c.last4}` : ""}${who(c)}`,
-      group: c.kind === "CREDIT" ? "Credit cards" : "Debit cards",
-    })),
-  ];
-}
-
+/** Button labels for source keys, each with what's on it to spend — as the app's pickers show. */
 async function labelSourceOptions(keys: string[]): Promise<SourceOption[]> {
   const cardIds = keys.filter((k) => k.startsWith("card:")).map((k) => k.slice(5));
   const accountIds = keys.filter((k) => k.startsWith("account:")).map((k) => k.slice(8));
   const [cards, accounts] = await Promise.all([
     cardIds.length
-      ? prisma.card.findMany({ where: { id: { in: cardIds } }, select: { id: true, name: true, last4: true } })
+      ? prisma.card.findMany({
+          where: { id: { in: cardIds } },
+          select: { id: true, name: true, last4: true, kind: true, accountId: true, parentAccountId: true },
+        })
       : [],
     accountIds.length
       ? prisma.account.findMany({ where: { id: { in: accountIds } }, select: { id: true, name: true } })
       : [],
   ]);
-  const names = new Map<string, string>([
-    ...cards.map((c) => [`card:${c.id}`, `💳 ${c.name}${c.last4 ? ` ••${c.last4}` : ""}`] as const),
-    ...accounts.map((a) => [`account:${a.id}`, `🏦 ${a.name}`] as const),
-  ]);
+  const money = async (accountId: string | null, credit: boolean): Promise<string> => {
+    if (!accountId) return "";
+    const n = credit ? await computeAccountAvailableLimit(accountId) : (await computeAccountBalance(accountId)).balance;
+    return n == null ? "" : ` · ${formatINR(n)}${credit ? " avail" : ""}`;
+  };
+  const labels = [
+    ...(await mapLimit(
+      cards,
+      4,
+      async (c) =>
+        [
+          `card:${c.id}`,
+          `💳 ${c.name}${c.last4 ? ` ••${c.last4}` : ""}${await money(cardPostingAccount(c), c.kind === "CREDIT")}`,
+        ] as const,
+    )),
+    ...(await mapLimit(accounts, 4, async (a) => [`account:${a.id}`, `🏦 ${a.name}${await money(a.id, false)}`] as const)),
+  ];
+  const names = new Map<string, string>(labels);
   return keys.map((key) => ({ key, label: names.get(key) ?? "(removed)" }));
 }
 
@@ -466,7 +469,7 @@ async function renderAlert(a: AlertWithView): Promise<{ html: string; keyboard: 
       const opts = await labelSourceOptions(a.sourceOptions);
       for (let i = 0; i < opts.length; i += 2) {
         keyboard.push(
-          opts.slice(i, i + 2).map((o, j) => ({ text: o.label.slice(0, 40), callback_data: `src:${a.id}:${i + j}` })),
+          opts.slice(i, i + 2).map((o, j) => ({ text: o.label.slice(0, 56), callback_data: `src:${a.id}:${i + j}` })),
         );
       }
     } else {
@@ -661,7 +664,23 @@ async function storeAlert(
 
 // ── recording ────────────────────────────────────────────────────────────
 
-class ReplyError extends Error {}
+/**
+ * A refusal to show the user. `message` is Telegram HTML; `plain` is the
+ * same words for the web form when the HTML version escapes a name.
+ */
+class ReplyError extends Error {
+  constructor(
+    message: string,
+    public plain?: string,
+  ) {
+    super(message);
+  }
+}
+
+/** A plain-text refusal, escaped for Telegram. */
+function refusal(text: string): ReplyError {
+  return new ReplyError(esc(text), text);
+}
 
 type FullCategory = CategoryRow & { parentCategoryId: string | null; group: string | null; isDefault: boolean };
 
@@ -764,11 +783,23 @@ async function prepareRecord(conn: Conn, alertId: string): Promise<Prepared> {
   if (alert.cardId) {
     const card = await prisma.card.findUnique({
       where: { id: alert.cardId },
-      select: { workspaceId: true, accountId: true, kind: true, ownerUserId: true, sharedWithUserIds: true },
+      select: {
+        workspaceId: true,
+        name: true,
+        last4: true,
+        accountId: true,
+        parentAccountId: true,
+        kind: true,
+        ownerUserId: true,
+        sharedWithUserIds: true,
+      },
     });
     if (!card || card.workspaceId !== actor.workspaceId) throw new ReplyError("That card no longer exists.");
     if (!canAccessRecord(actor.session, card)) throw new ReplyError("You don't have access to that card.");
-    accountId = card.accountId ?? accountId;
+    // The card's own account, or the bank account a debit card draws on —
+    // never nothing, which would record money that moves no balance.
+    accountId = cardPostingAccount(card);
+    if (!accountId) throw refusal(`${card.name}${card.last4 ? ` ••${card.last4}` : ""} ${UNLINKED_DEBIT_CARD}`);
     cardKind = card.kind;
   }
   if (accountId) {
@@ -820,6 +851,12 @@ async function writeRecord(
 ): Promise<void> {
   const { actor, alert, amount, type, accountId, cardKind } = prep;
   const { category, description, splits } = input;
+  // Money out can't take an account below zero or a card past its limit —
+  // the rule the app's pickers apply by greying those rows out.
+  if (type === "EXPENSE" && accountId) {
+    const short = await shortfall(accountId, amount);
+    if (short) throw refusal(short);
+  }
   const isSingle = splits.length === 1;
   const chargeType: MemberChargeType =
     splits.length === 0
@@ -1024,6 +1061,43 @@ async function formPrefill(
   };
 }
 
+/**
+ * The contact the last alert from this payee was recorded against — as a
+ * transfer to or from them, or a settlement with them — so a regular
+ * payment to a person fills itself in the second time.
+ */
+async function lastPayeeContact(
+  conn: Conn,
+  a: { id: string; counterparty: string | null },
+): Promise<string | null> {
+  const payee = a.counterparty?.trim();
+  if (!payee) return null;
+  const last = await prisma.bankAlert.findFirst({
+    where: {
+      connectionId: conn.id,
+      id: { not: a.id },
+      status: BankAlertStatus.RECORDED,
+      counterparty: { equals: payee, mode: "insensitive" },
+      transactionId: { not: null },
+    },
+    orderBy: { receivedAt: "desc" },
+    select: {
+      transaction: {
+        select: {
+          categoryId: true,
+          beneficiaryContactId: true,
+          transfer: { select: { fromContactId: true, toContactId: true } },
+        },
+      },
+    },
+  });
+  const t = last?.transaction;
+  if (!t) return null;
+  if (t.transfer) return t.transfer.toContactId ?? t.transfer.fromContactId ?? null;
+  // A settlement: no category, the contact on the row.
+  return !t.categoryId ? t.beneficiaryContactId : null;
+}
+
 /** Everything the Fill-in form needs to render, in one round trip. */
 export async function formView(conn: Conn, alertId: string) {
   const actor = await loadActor(conn);
@@ -1041,24 +1115,35 @@ export async function formView(conn: Conn, alertId: string) {
   });
   if (!a || a.connectionId !== conn.id) throw new FormError("Alert not found.", 404);
   const type = a.direction === "CREDIT" ? "INCOME" : "EXPENSE";
-  const [sources, categories, contacts] = await Promise.all([
-    allSourceOptions(actor),
+  const [funding, categories, contactRows, owed] = await Promise.all([
+    fundingView(actor),
     categoriesFor(actor, type),
-    type === "EXPENSE"
-      ? prisma.contact.findMany({
-          where: { workspaceId: actor.workspaceId, active: true },
-          select: { id: true, name: true, favorite: true },
-          orderBy: [{ favorite: "desc" }, { name: "asc" }],
-        })
-      : Promise.resolve([]),
+    prisma.contact.findMany({
+      where: { workspaceId: actor.workspaceId, active: true },
+      select: { id: true, name: true, favorite: true },
+      orderBy: [{ favorite: "desc" }, { name: "asc" }],
+    }),
+    contactBalances(actor.workspaceId),
   ]);
-  const prefill = await formPrefill(conn, a, categories);
-  const [targets, cards, insight] = await Promise.all([
-    transferTargetOptions(actor),
-    creditCardOptions(actor),
+  const contacts = contactRows.map((c) => ({
+    ...c,
+    owesMe: owed.get(c.id)?.owesMe ?? 0,
+    iOwe: owed.get(c.id)?.iOwe ?? 0,
+  }));
+  const [prefill, insight, lastContact] = await Promise.all([
+    formPrefill(conn, a, categories),
     alertInsight(conn, actor, a),
+    lastPayeeContact(conn, a),
   ]);
-  const ownKey = a.accountId ? `account:${a.accountId}` : null;
+
+  // The account the alert's money moves through: a card's own, or the bank
+  // account a debit card draws on. A card with neither can't be recorded
+  // against, so the form asks for the account instead.
+  const card = a.cardId ? funding.cards.find((c) => c.id === a.cardId) : undefined;
+  const unlinkedCard = !!card && !card.accountId;
+  const source = a.cardId ? (unlinkedCard ? null : `card:${a.cardId}`) : a.accountId ? `account:${a.accountId}` : null;
+
+  const targets = funding.accounts.map((t) => ({ key: `account:${t.id}`, label: t.name, kind: t.kind }));
   const pairAccount = insight.pair?.kind === "transfer" ? insight.pair.alert.accountId : null;
   const hintTarget =
     insight.hint === "broker"
@@ -1068,13 +1153,32 @@ export async function formView(conn: Conn, alertId: string) {
         : undefined;
   const transferLike =
     insight.pair?.kind === "transfer" || insight.hint === "transfer" || insight.hint === "broker" || insight.hint === "wallet";
+  const known = (id: string | null) => (id && contacts.some((c) => c.id === id) ? id : null);
+  // A payee recorded against a contact before, else a payee whose name is a
+  // contact's — unless the payee reads like a shop the category list knows.
+  const byName = prefill.note?.startsWith("Filled in") || prefill.categoryId ? null : contactFromPayee(readablePayee(a.counterparty), contacts);
+  const suggestedContact = known(lastContact) ?? byName?.id ?? null;
+  const defaultKind =
+    insight.hint === "card" && type === "EXPENSE" && !a.cardId
+      ? "card"
+      : transferLike
+        ? "transfer"
+        : known(lastContact) || byName
+          ? "contact"
+          : "expense";
   return {
     record: {
-      defaultKind: insight.hint === "card" && type === "EXPENSE" && !a.cardId ? "card" : transferLike ? "transfer" : "expense",
-      targets: targets.filter((t) => t.key !== ownKey).map(({ key, label, group }) => ({ key, label, group })),
+      defaultKind,
       suggestedTarget: pairAccount ? `account:${pairAccount}` : (hintTarget?.key ?? null),
-      cards,
+      cards: funding.cards
+        .filter((c) => c.kind === "CREDIT" && c.accountId)
+        .map((c) => ({
+          id: c.id,
+          label: `${c.name}${c.last4 ? ` ••${c.last4}` : ""}`,
+          due: funding.cardDue[c.id] ?? 0,
+        })),
       canCardPay: type === "EXPENSE" && !a.cardId,
+      suggestedContact,
       pair:
         insight.pair?.kind === "transfer"
           ? {
@@ -1102,7 +1206,9 @@ export async function formView(conn: Conn, alertId: string) {
       sourceLabel: a.bank
         ? describeSource({ bank: a.bank as BankCode, instrument: a.instrument as Instrument, last4: a.last4 })
         : a.sender,
-      source: a.cardId ? `card:${a.cardId}` : a.accountId ? `account:${a.accountId}` : null,
+      source,
+      /** Why the account picked for this alert can't be used as it is. */
+      sourceNote: unlinkedCard ? `${card!.name}${card!.last4 ? ` ••${card!.last4}` : ""} ${UNLINKED_DEBIT_CARD}` : null,
       recorded: a.transaction
         ? {
             description: a.transaction.description,
@@ -1113,7 +1219,8 @@ export async function formView(conn: Conn, alertId: string) {
         : null,
     },
     prefill,
-    sources,
+    /** Accounts and cards with what's on them — the app's own pickers' data. */
+    funding: { accounts: funding.accounts, cards: funding.cards, order: funding.order },
     categories: categories.map((c) => ({
       id: c.id,
       name: c.name,
@@ -1130,8 +1237,22 @@ export type FormSubmit =
   | {
       action: "record";
       source: string;
-      /** What it is: a plain expense / income (default), or money moved. */
-      kind?: "expense" | "transfer" | "card";
+      /**
+       * What it is: a plain expense / income (default), money moved to or
+       * from another of the user's accounts, a credit card bill, or money
+       * sent to or received from a contact.
+       */
+      kind?: "expense" | "transfer" | "card" | "contact";
+      /** Contact: who the money went to or came from. */
+      contactId?: string;
+      /**
+       * Contact: what the money is. `owed` — a debit they'll pay back, or a
+       * credit the user will; `settle` — it pays down what's already owed
+       * that way; `none` — nothing owed either way.
+       */
+      purpose?: "owed" | "settle" | "none";
+      /** Settle: what the part beyond what was owed is. */
+      leftover?: "OBLIGATION" | "GIFT" | "ADVANCE";
       /** Transfer: the account on the other side ("account:<id>"). */
       other?: string;
       /** Card payment: the credit card paid. */
@@ -1183,7 +1304,7 @@ export async function formSubmit(conn: Conn, alertId: string, body: FormSubmit):
   try {
     prep = await prepareRecord(conn, alertId);
   } catch (e) {
-    if (e instanceof ReplyError) throw new FormError(e.message, 409);
+    if (e instanceof ReplyError) throw new FormError(e.plain ?? e.message, 409);
     throw e;
   }
   // The form shows the bank's amount and date to edit, as the dialog would;
@@ -1199,6 +1320,9 @@ export async function formSubmit(conn: Conn, alertId: string, body: FormSubmit):
   }
   if (body.kind === "transfer" || body.kind === "card") {
     return recordTransfer(conn, prep, body, date);
+  }
+  if (body.kind === "contact") {
+    return recordContact(conn, prep, body, date);
   }
 
   let category: CategoryRow | null = null;
@@ -1235,7 +1359,7 @@ export async function formSubmit(conn: Conn, alertId: string, body: FormSubmit):
   try {
     await writeRecord(prep, input);
   } catch (e) {
-    if (e instanceof ReplyError) throw new FormError(e.message, 409);
+    if (e instanceof ReplyError) throw new FormError(e.plain ?? e.message, 409);
     throw e;
   }
   const html = await confirmationHtml(prep, input);
@@ -1290,12 +1414,25 @@ async function applySource(
   if (key.startsWith("card:")) {
     const card = await prisma.card.findUnique({
       where: { id: key.slice(5) },
-      select: { id: true, workspaceId: true, accountId: true, active: true, ownerUserId: true, sharedWithUserIds: true },
+      select: {
+        id: true,
+        name: true,
+        last4: true,
+        kind: true,
+        workspaceId: true,
+        accountId: true,
+        parentAccountId: true,
+        active: true,
+        ownerUserId: true,
+        sharedWithUserIds: true,
+      },
     });
     if (!card || !card.active || card.workspaceId !== actor.workspaceId || !canAccessRecord(actor.session, card)) {
       return { error: "Card not found." };
     }
-    target = { cardId: card.id, accountId: card.accountId };
+    const post = cardPostingAccount(card);
+    if (!post) return { error: `${card.name}${card.last4 ? ` ••${card.last4}` : ""} ${UNLINKED_DEBIT_CARD}` };
+    target = { cardId: card.id, accountId: post };
     if (alert.sourceKey) await rememberSource(conn.id, alert.sourceKey, { cardId: card.id });
   } else if (key.startsWith("account:")) {
     const account = await prisma.account.findUnique({
@@ -1578,47 +1715,6 @@ async function handleCallback(cq: tg.TgCallbackQuery): Promise<void> {
 
 const OPEN_STATUSES: BankAlertStatus[] = [BankAlertStatus.PENDING, BankAlertStatus.DUPLICATE, BankAlertStatus.UNPARSED];
 
-type TargetOption = { key: string; label: string; group: string; kind: string };
-
-/** Accounts money can move to or from in a transfer (rupee ones: a foreign wallet needs its own figure). */
-async function transferTargetOptions(actor: Actor): Promise<TargetOption[]> {
-  const visible = visibilityFilter(actor.session, actor.ownOnly);
-  const accounts = await prisma.account.findMany({
-    where: {
-      workspaceId: actor.workspaceId,
-      active: true,
-      kind: { in: ["BANK", "WALLET", "CASH", "BROKERAGE"] },
-      ...visible,
-    },
-    select: { id: true, name: true, kind: true, currency: true },
-    orderBy: { name: "asc" },
-  });
-  const GROUP: Record<string, string> = {
-    BANK: "Bank accounts",
-    WALLET: "Wallets",
-    CASH: "Cash",
-    BROKERAGE: "Brokerage wallets",
-  };
-  return accounts
-    .filter((a) => !isForeignWallet(a))
-    .map((a) => ({ key: `account:${a.id}`, label: a.name, group: GROUP[a.kind] ?? "Other", kind: a.kind }));
-}
-
-async function creditCardOptions(actor: Actor): Promise<Array<{ id: string; label: string }>> {
-  const cards = await prisma.card.findMany({
-    where: {
-      workspaceId: actor.workspaceId,
-      active: true,
-      kind: "CREDIT",
-      accountId: { not: null },
-      ...visibilityFilter(actor.session, actor.ownOnly),
-    },
-    select: { id: true, name: true, last4: true },
-    orderBy: { name: "asc" },
-  });
-  return cards.map((c) => ({ id: c.id, label: `${c.name}${c.last4 ? ` ••${c.last4}` : ""}` }));
-}
-
 const insightSelect = {
   id: true,
   status: true,
@@ -1766,6 +1862,10 @@ async function recordTransfer(
     other = m[1];
   }
   if (other === own) throw new FormError("Pick a different account for the other side.");
+  // The paying side has to hold the money — the rule the app's pickers
+  // apply. (A brokerage wallet is checked by createTransfer itself.)
+  const short = await shortfall(debit ? own : other, prep.amount);
+  if (short) throw new FormError(short);
 
   // The paired alert closes only when it is the other side of this very transfer.
   let pairId: string | null = null;
@@ -1829,7 +1929,7 @@ async function recordTransfer(
       },
     );
   } catch (e) {
-    if (e instanceof ReplyError) throw new FormError(e.message, 409);
+    if (e instanceof ReplyError) throw new FormError(e.plain ?? e.message, 409);
     if (e instanceof TransferError || e instanceof BrokerageError) {
       throw new FormError(e.message, e.status === 403 ? 403 : e.status === 404 ? 404 : 400);
     }
@@ -1845,6 +1945,187 @@ async function recordTransfer(
       .sendMessage(conn.telegramChatId, `✅ ${esc(message)} · ${inr(prep.amount)}`, {
         replyTo: alert.telegramMessageId ?? undefined,
       })
+      .catch((e) => console.warn("[bank-alerts] confirmation failed", e));
+  }
+  return { status: "RECORDED", message };
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/**
+ * Record an alert as money sent to, or received from, a contact — the
+ * transaction dialog's "To someone" transfer, or the contact page's Settle:
+ *
+ *  - `owed`: a debit they'll pay back (Expect this back) or a credit the
+ *    user will (I'll pay this back) — createTransfer with the obligation.
+ *  - `settle`: it pays down what's already owed that way, oldest first,
+ *    through settleContactCharges; anything beyond is a new debt the
+ *    other way, a gift or advance credit, as the user says.
+ *  - `none`: a plain transfer, nothing owed.
+ *
+ * The alert links to the transaction on its own account and closes in the
+ * same database transaction.
+ */
+async function recordContact(
+  conn: Conn,
+  prep: Prepared,
+  body: RecordBody,
+  date: Date | undefined,
+): Promise<{ status: string; message: string }> {
+  const { actor, alert } = prep;
+  const own = prep.accountId;
+  if (!own) throw new FormError("Pick the account for this alert first.");
+  const debit = alert.direction === "DEBIT";
+  const contact = body.contactId
+    ? await prisma.contact.findUnique({
+        where: { id: body.contactId },
+        select: { id: true, name: true, workspaceId: true, active: true },
+      })
+    : null;
+  if (!contact || contact.workspaceId !== actor.workspaceId || !contact.active) {
+    throw new FormError(debit ? "Pick who you sent it to." : "Pick who sent it.");
+  }
+  const purpose = body.purpose;
+  if (!purpose) {
+    throw new FormError(
+      debit
+        ? `Say what this is — lent to ${contact.name}, paying them back, or nothing owed.`
+        : `Say what this is — ${contact.name} paying you back, borrowed from them, or nothing owed.`,
+    );
+  }
+  if (debit) {
+    const short = await shortfall(own, prep.amount);
+    if (short) throw new FormError(short);
+  }
+  const amount = prep.amount;
+  const day = (date ?? alertDate(alert)).toISOString().slice(0, 10);
+  const notes = body.description.trim() || null;
+  const ctx = { workspaceId: actor.workspaceId, userId: actor.userId };
+  const now = new Date();
+  // Inside the write's own database transaction: a second tap, a text
+  // reply or the web page racing this must not record the money twice.
+  const claim = async (tx: Prisma.TransactionClient, transactionId: string | null) => {
+    const claimed = await tx.bankAlert.updateMany({
+      where: { id: alert.id, status: BankAlertStatus.PENDING },
+      data: { status: BankAlertStatus.RECORDED, transactionId, resolvedAt: now, note: null },
+    });
+    if (claimed.count !== 1) throw new ReplyError("This alert has already been handled.");
+  };
+
+  let message: string;
+  try {
+    if (purpose === "settle") {
+      if (!checkRoutePermission(actor.session, "members", "write").allowed) {
+        throw new FormError("You don't have access to settle with contacts in this workspace.", 403);
+      }
+      // Debit → paying back what I owe them; credit → them paying back.
+      const direction = debit ? MemberChargeDirection.USER_OWES : MemberChargeDirection.OWED_TO_USER;
+      const open = await prisma.memberCharge.findMany({
+        where: {
+          workspaceId: actor.workspaceId,
+          beneficiaryContactId: contact.id,
+          direction,
+          status: { in: [MemberChargeStatus.OUTSTANDING, MemberChargeStatus.PARTIAL] },
+        },
+        select: {
+          id: true,
+          amount: true,
+          settledAmount: true,
+          createdAt: true,
+          originSplit: { select: { transaction: { select: { date: true } } } },
+        },
+      });
+      // Oldest first — as the Settle dialog spreads a payment.
+      const when = (c: (typeof open)[number]) => (c.originSplit?.transaction.date ?? c.createdAt).getTime();
+      open.sort((x, y) => when(x) - when(y));
+      const lines: Array<{ chargeId: string; amount: number }> = [];
+      let left = amount;
+      for (const c of open) {
+        const remaining = round2(Number(c.amount) - Number(c.settledAmount));
+        const take = round2(Math.min(remaining, left));
+        if (take <= 0.005) continue;
+        lines.push({ chargeId: c.id, amount: take });
+        left = round2(left - take);
+        if (left <= 0.005) break;
+      }
+      if (!lines.length) {
+        throw new FormError(
+          debit
+            ? `You don't owe ${contact.name} anything — pick “Lent” or “Nothing owed”.`
+            : `${contact.name} doesn't owe you anything — pick “Borrowed” or “Nothing owed”.`,
+        );
+      }
+      const leftover = round2(amount - lines.reduce((sum, l) => sum + l.amount, 0));
+      if (leftover > 0.005 && !body.leftover) {
+        throw new FormError(
+          `${inr(leftover)} of this is more than ${debit ? `you owed ${contact.name}` : `${contact.name} owed you`} — say what the extra is.`,
+        );
+      }
+      const r = await settleContactCharges(
+        ctx,
+        actor.session,
+        contact.id,
+        {
+          lines,
+          accountId: own,
+          // A credit card books through its own account; a debit card's
+          // money is its bank account's, extra and all.
+          cardId: prep.cardKind === "CREDIT" ? alert.cardId : null,
+          paidAt: day,
+          notes: notes ?? undefined,
+          receivedAmount: amount,
+          ...(leftover > 0.005 ? { leftover: { amount: leftover, kind: body.leftover! } } : {}),
+        },
+        (tx, res) => claim(tx, res.transactionId ?? res.leftover?.transactionId ?? null),
+      );
+      const settled = inr(r.totalSettled);
+      message = debit ? `Paid ${contact.name} back ${settled}` : `${contact.name} paid back ${settled}`;
+      if (r.leftover) {
+        message +=
+          r.leftover.kind === "OBLIGATION"
+            ? ` · the extra ${inr(r.leftover.amount)} is now owed ${debit ? "to you" : `to ${contact.name}`}`
+            : r.leftover.kind === "GIFT"
+              ? ` · the extra ${inr(r.leftover.amount)} as a gift`
+              : ` · the extra ${inr(r.leftover.amount)} held as advance credit`;
+      }
+    } else {
+      if (!checkRoutePermission(actor.session, "transfers", "write").allowed) {
+        throw new FormError("You don't have access to record transfers in this workspace.", 403);
+      }
+      const owed = purpose === "owed";
+      const parsed = transferCreateSchema.safeParse({
+        ...(debit ? { fromAccountId: own, toContactId: contact.id } : { fromContactId: contact.id, toAccountId: own }),
+        amount,
+        date: day,
+        notes,
+        expectBack: debit && owed,
+        oweBack: !debit && owed,
+      });
+      if (!parsed.success) throw new FormError(parsed.error.issues[0]?.message ?? "That transfer isn't valid.");
+      await createTransfer(ctx, actor.session, parsed.data, (tx, r) => claim(tx, debit ? r.fromLegId : r.toLegId));
+      message = debit
+        ? owed
+          ? `Lent ${contact.name} ${inr(amount)} — they owe you`
+          : `Sent ${contact.name} ${inr(amount)}`
+        : owed
+          ? `Borrowed ${inr(amount)} from ${contact.name} — you owe them`
+          : `Received ${inr(amount)} from ${contact.name}`;
+    }
+  } catch (e) {
+    if (e instanceof FormError) throw e;
+    if (e instanceof ReplyError) throw new FormError(e.plain ?? e.message, 409);
+    if (e instanceof SettleError || e instanceof TransferError || e instanceof BrokerageError) {
+      throw new FormError(e.message, e.status === 403 ? 403 : e.status === 404 ? 404 : 400);
+    }
+    if (isChargeOverSettleViolation(e)) throw new FormError(CHARGE_OVERSETTLE_MESSAGE, 409);
+    if (isContactAdvanceViolation(e)) throw new FormError(CONTACT_ADVANCE_MESSAGE, 409);
+    throw e;
+  }
+
+  await pushAlert(alert.id).catch((e) => console.warn("[bank-alerts] refresh failed", e));
+  if (conn.telegramChatId) {
+    await tg
+      .sendMessage(conn.telegramChatId, `✅ ${esc(message)}`, { replyTo: alert.telegramMessageId ?? undefined })
       .catch((e) => console.warn("[bank-alerts] confirmation failed", e));
   }
   return { status: "RECORDED", message };

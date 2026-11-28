@@ -3,10 +3,15 @@
 /**
  * Record a bank alert: the website's expense / income form — amount, date,
  * pay-from, category, description, split — filled in from the alert, plus
- * "Record as" for money that only moved between your own accounts: a
- * transfer, or a credit card bill paid from a bank account. Used inside
- * Telegram (the Fill-in Mini App) and in the bank-alerts page's drawer; the
- * caller supplies `request`, which knows how to reach the API from there.
+ * "Record as" for money that isn't spending: a transfer between your own
+ * accounts or with a contact (lent, borrowed, paid back), or a credit card
+ * bill paid from a bank account. Used inside Telegram (the Fill-in Mini App)
+ * and in the bank-alerts page's drawer; the caller supplies `request`, which
+ * knows how to reach the API from there.
+ *
+ * The account pickers are the app's own (buildFundingSourceGroups): each row
+ * shows its balance or available limit, and money can't go out of a row
+ * that doesn't hold it — the server refuses it too.
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { CategoryCombobox, type CategoryRow } from "@/components/categories/category-combobox";
@@ -22,10 +27,19 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { AmountInput } from "@/components/ui/amount-input";
 import { DateInput } from "@/components/ui/date-input";
-import { NativeSelect, type NativeSelectGroup } from "@/components/ui/native-select";
-import { cn } from "@/lib/utils";
+import { NativeSelect, type NativeSelectGroup, type NativeSelectOption } from "@/components/ui/native-select";
+import {
+  buildFundingSourceGroups,
+  parseFundingSource,
+  type FundingAccount,
+  type FundingCard,
+  type FundingSourceKind,
+} from "@/lib/funding-sources";
+import { cn, formatINR } from "@/lib/utils";
 
-type Kind = "expense" | "transfer" | "card";
+type Kind = "expense" | "transfer" | "card" | "contact";
+type Purpose = "owed" | "settle" | "none";
+type LeftoverKind = "OBLIGATION" | "GIFT" | "ADVANCE";
 
 export type AlertFormView = {
   alert: {
@@ -41,25 +55,33 @@ export type AlertFormView = {
     channel: string | null;
     sourceLabel: string;
     source: string | null;
+    sourceNote: string | null;
     recorded: { description: string; category: string | null } | null;
   };
   record: {
     defaultKind: Kind;
-    targets: Array<{ key: string; label: string; group: string }>;
     suggestedTarget: string | null;
-    cards: Array<{ id: string; label: string }>;
+    cards: Array<{ id: string; label: string; due: number }>;
     canCardPay: boolean;
+    suggestedContact: string | null;
     pair: { id: string; amount: number; label: string; accountKey: string | null } | null;
   };
   prefill: { categoryId: string | null; description: string; note: string | null };
-  sources: Array<{ key: string; label: string; group?: string }>;
+  funding: { accounts: FundingAccount[]; cards: FundingCard[]; order: FundingSourceKind[] };
   categories: CategoryRow[];
-  contacts: Array<{ id: string; name: string; favorite: boolean }>;
+  contacts: Array<{ id: string; name: string; favorite: boolean; owesMe: number; iOwe: number }>;
 };
+
+const ALL_SOURCE_KINDS: FundingSourceKind[] = ["BANK", "WALLET", "CASH", "DEBIT", "CREDIT"];
+/** A card bill is paid from a bank account, wallet or cash — never another card. */
+const CARD_BILL_SOURCE_KINDS: FundingSourceKind[] = ["BANK", "WALLET", "CASH", "DEBIT"];
+const TARGET_KINDS: FundingSourceKind[] = ["BANK", "WALLET", "CASH"];
 
 function money(n: number) {
   return `₹${n.toLocaleString("en-IN", { minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2 })}`;
 }
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
 
 function dayLabel(ymd: string) {
   return new Date(`${ymd}T00:00:00Z`).toLocaleDateString("en-IN", {
@@ -70,14 +92,28 @@ function dayLabel(ymd: string) {
   });
 }
 
-function grouped(rows: Array<{ key: string; label: string; group?: string }>): NativeSelectGroup[] {
-  const out = new Map<string, NativeSelectGroup>();
-  for (const s of rows) {
-    const label = s.group ?? "Other";
-    if (!out.has(label)) out.set(label, { label, options: [] });
-    out.get(label)!.options.push({ value: s.key, label: s.label });
+/** What a picked account or card has to spend, and the account its money moves through. */
+function fundsOf(
+  key: string,
+  funding: AlertFormView["funding"],
+): { label: string; accountId: string | null; available: number | null; limit: boolean } | null {
+  const ref = parseFundingSource(key);
+  if (!ref) return null;
+  if (ref.kind === "account") {
+    const a = funding.accounts.find((x) => x.id === ref.id);
+    return a ? { label: a.name, accountId: a.id, available: a.balance, limit: false } : null;
   }
-  return [...out.values()];
+  if (ref.kind === "card") {
+    const c = funding.cards.find((x) => x.id === ref.id);
+    if (!c) return null;
+    return {
+      label: `${c.name}${c.last4 ? ` ••${c.last4}` : ""}`,
+      accountId: c.accountId,
+      available: c.availableLimit,
+      limit: c.kind === "CREDIT",
+    };
+  }
+  return null;
 }
 
 export function AlertRecordForm({
@@ -98,12 +134,17 @@ export function AlertRecordForm({
   const [view, setView] = useState<AlertFormView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [kind, setKind] = useState<Kind>("expense");
+  /** Which half of "Transfer" was last open, so the kind button returns to it. */
+  const [transferWith, setTransferWith] = useState<"transfer" | "contact">("transfer");
   const [amount, setAmount] = useState("");
   const [date, setDate] = useState("");
   const [source, setSource] = useState("");
   const [other, setOther] = useState("");
   const [cardId, setCardId] = useState("");
   const [closePair, setClosePair] = useState(true);
+  const [contactId, setContactId] = useState("");
+  const [purpose, setPurpose] = useState<Purpose | "">("");
+  const [leftoverKind, setLeftoverKind] = useState<LeftoverKind | "">("");
   const [categoryId, setCategoryId] = useState("");
   const [description, setDescription] = useState("");
   const [splits, setSplits] = useState<SplitDraft[]>([]);
@@ -113,6 +154,14 @@ export function AlertRecordForm({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
+
+  /** What a contact pick starts as: paying down what's owed that way, if anything is. */
+  const purposeFor = useCallback((v: AlertFormView | null, id: string): Purpose | "" => {
+    const c = v?.contacts.find((x) => x.id === id);
+    if (!c || !v) return "";
+    const owedThisWay = v.alert.type === "INCOME" ? c.owesMe : c.iOwe;
+    return owedThisWay > 0.005 ? "settle" : "";
+  }, []);
 
   /** `fill` puts the alert's values in the fields — on open only, so a reload keeps edits. */
   const load = useCallback(
@@ -127,15 +176,18 @@ export function AlertRecordForm({
       setView(v);
       if (!fill) return;
       setKind(v.record.defaultKind);
+      setTransferWith(v.record.defaultKind === "contact" ? "contact" : "transfer");
       setAmount(v.alert.amount == null ? "" : String(v.alert.amount));
       setDate(v.alert.date);
       setSource(v.alert.source ?? "");
       setOther(v.record.suggestedTarget ?? "");
       setCardId(v.record.cards.length === 1 ? v.record.cards[0].id : "");
+      setContactId(v.record.suggestedContact ?? "");
+      setPurpose(v.record.suggestedContact ? purposeFor(v, v.record.suggestedContact) : "");
       setCategoryId(v.prefill.categoryId ?? "");
       setDescription(v.record.defaultKind === "expense" ? v.prefill.description : "");
     },
-    [request],
+    [request, purposeFor],
   );
 
   useEffect(() => {
@@ -144,27 +196,99 @@ export function AlertRecordForm({
   }, [load, alertId]);
 
   const amtNum = Number(amount) || 0;
+  const isIncome = view?.alert.type === "INCOME";
   const shownSplits = splitMode === "equal" ? recalcEqual(splits, amtNum) : splits;
-  const sourceGroups = useMemo(() => grouped(view?.sources ?? []), [view]);
-  const targetGroups = useMemo(() => grouped(view?.record.targets ?? []), [view]);
-  const cardOptions = useMemo(
-    () => (view?.record.cards ?? []).map((c) => ({ value: c.id, label: c.label })),
+  const funding = view?.funding;
+
+  // Money leaves the alert's own account on every debit; on a credit it
+  // leaves the transfer's other account instead.
+  const sourceGroups = useMemo<NativeSelectGroup[]>(
+    () =>
+      funding
+        ? buildFundingSourceGroups({
+            accounts: funding.accounts,
+            cards: funding.cards,
+            order: funding.order,
+            kinds: kind === "card" ? CARD_BILL_SOURCE_KINDS : ALL_SOURCE_KINDS,
+            amount: amtNum,
+            direction: isIncome ? "in" : "out",
+          })
+        : [],
+    [funding, kind, amtNum, isIncome],
+  );
+  const targetGroups = useMemo<NativeSelectGroup[]>(() => {
+    if (!funding) return [];
+    const ownAccountId = fundsOf(source, funding)?.accountId ?? null;
+    const groups = buildFundingSourceGroups({
+      accounts: funding.accounts,
+      order: funding.order,
+      kinds: TARGET_KINDS,
+      amount: amtNum,
+      direction: isIncome ? "out" : "in",
+      excludeAccountIds: ownAccountId ? [ownAccountId] : [],
+    });
+    // Brokerage wallets aren't funding sources in the app's pickers, but money
+    // does move to and from them — a broker top-up, a withdrawal.
+    const brokers: NativeSelectOption[] = funding.accounts
+      .filter((a) => a.kind === "BROKERAGE" && a.id !== ownAccountId)
+      .map((a) => ({
+        value: `account:${a.id}`,
+        label: a.name,
+        hint: formatINR(a.balance),
+        disabled: !!isIncome && amtNum > a.balance + 0.005,
+      }));
+    return brokers.length ? [...groups, { label: "Brokerage wallets", options: brokers }] : groups;
+  }, [funding, source, amtNum, isIncome]);
+  const cardOptions = useMemo<NativeSelectOption[]>(
+    () =>
+      (view?.record.cards ?? []).map((c) => ({
+        value: c.id,
+        label: c.label,
+        hint: c.due > 0.005 ? `${formatINR(c.due)} due` : "nothing due",
+      })),
+    [view],
+  );
+  const contactOptions = useMemo<NativeSelectOption[]>(
+    () =>
+      (view?.contacts ?? []).map((c) => {
+        const bits = [
+          c.owesMe > 0.005 ? `owes you ${formatINR(c.owesMe)}` : null,
+          c.iOwe > 0.005 ? `you owe ${formatINR(c.iOwe)}` : null,
+        ].filter(Boolean);
+        return { value: c.id, label: c.name, favorite: c.favorite, hint: bits.join(" · ") || undefined };
+      }),
     [view],
   );
 
   if (loadError) return <p className="p-6 text-center text-sm text-muted-foreground">{loadError}</p>;
-  if (!view) return <p className="p-6 text-center text-sm text-muted-foreground">Loading…</p>;
+  if (!view || !funding) return <p className="p-6 text-center text-sm text-muted-foreground">Loading…</p>;
 
   const a = view.alert;
-  const isIncome = a.type === "INCOME";
+  const own = fundsOf(source, funding);
   const pair = view.record.pair;
   const pairFits = !!pair && kind === "transfer" && !!pair.accountKey && pair.accountKey === other;
+  const isTransfer = kind === "transfer" || kind === "contact";
+  const contact = view.contacts.find((c) => c.id === contactId) ?? null;
+  const owedThisWay = contact ? (isIncome ? contact.owesMe : contact.iOwe) : 0;
+  const settleLeftover = kind === "contact" && purpose === "settle" ? round2(amtNum - owedThisWay) : 0;
+  const needsLeftover = settleLeftover > 0.005 && owedThisWay > 0.005;
+
+  // The side money leaves from, and whether it holds enough.
+  const payer =
+    kind === "transfer" && isIncome ? fundsOf(other, funding) : !isIncome ? own : null;
+  const short =
+    payer && payer.available != null && amtNum > payer.available + 0.005
+      ? payer.limit
+        ? `${payer.label} has ${money(Math.max(0, payer.available))} of its limit left — ${money(round2(amtNum - payer.available))} short.`
+        : `${payer.label} has ${money(payer.available)} — ${money(round2(amtNum - payer.available))} short. Record the money that came into it first, or pick another account.`
+      : null;
+
   const kinds: Array<{ key: Kind; label: string; hint: string }> = [
     { key: "expense", label: isIncome ? "Income" : "Expense", hint: isIncome ? "Money you earned or got back" : "Spending, with a category" },
     {
-      key: "transfer",
+      key: transferWith,
       label: isIncome ? "Transfer in" : "Transfer",
-      hint: isIncome ? "From another of your accounts" : "To your bank, wallet, cash or broker",
+      hint: isIncome ? "From your account or a contact" : "To your account or a contact",
     },
     ...(view.record.canCardPay && view.record.cards.length
       ? [{ key: "card" as Kind, label: "Card bill payment", hint: "Pays a credit card's statement" }]
@@ -178,10 +302,17 @@ export function AlertRecordForm({
       if (!(amtNum > 0)) return setError("Enter an amount more than ₹0.");
       if (!date) return setError("Pick a date.");
       if (!source) return setError(isIncome ? "Pick where the money came in." : "Pick what it was paid from.");
+      if (own && !own.accountId) return setError(a.sourceNote ?? "That card isn't linked to an account — pick another.");
       if (kind === "transfer" && !other) {
         return setError(isIncome ? "Pick the account the money came from." : "Pick the account the money went to.");
       }
       if (kind === "card" && !cardId) return setError("Pick the credit card you paid.");
+      if (kind === "contact") {
+        if (!contactId) return setError(isIncome ? "Pick who sent it." : "Pick who you sent it to.");
+        if (!purpose) return setError("Say what this money is.");
+        if (needsLeftover && !leftoverKind) return setError(`Say what the extra ${money(settleLeftover)} is.`);
+      }
+      if (short) return setError(short);
     }
     setBusy(true);
     try {
@@ -206,6 +337,9 @@ export function AlertRecordForm({
                 : { categoryId: null, splits: [] }),
               ...(kind === "transfer" ? { other, ...(pairFits && closePair ? { closePairId: pair!.id } : {}) } : {}),
               ...(kind === "card" ? { cardId } : {}),
+              ...(kind === "contact"
+                ? { contactId, purpose, ...(needsLeftover && leftoverKind ? { leftover: leftoverKind } : {}) }
+                : {}),
             },
       );
       const body = await res.json().catch(() => ({}));
@@ -264,6 +398,55 @@ export function AlertRecordForm({
     );
   }
 
+  const name = contact?.name ?? "them";
+  const purposes: Array<{ key: Purpose; label: string; hint: string; disabled?: boolean }> = isIncome
+    ? [
+        {
+          key: "settle",
+          label: "Paying me back",
+          hint:
+            owedThisWay > 0.005
+              ? `${name} owes you ${money(owedThisWay)} — clears it, oldest first`
+              : `${name} doesn't owe you anything`,
+          disabled: !!contact && owedThisWay <= 0.005,
+        },
+        { key: "owed", label: "Borrowed — I'll pay it back", hint: `Tracked as money you owe ${name}` },
+        { key: "none", label: "Nothing owed", hint: "A gift, salary or reimbursement — nothing to pay back" },
+      ]
+    : [
+        {
+          key: "settle",
+          label: "Paying back what I owe",
+          hint:
+            owedThisWay > 0.005
+              ? `You owe ${name} ${money(owedThisWay)} — clears it, oldest first`
+              : `You don't owe ${name} anything`,
+          disabled: !!contact && owedThisWay <= 0.005,
+        },
+        { key: "owed", label: "Lent — they'll pay me back", hint: `Adds to what ${name} owes you` },
+        { key: "none", label: "Nothing owed", hint: "Just money sent — no balance kept with them" },
+      ];
+  const leftoverOptions: Array<{ key: LeftoverKind; label: string; hint: string }> = [
+    {
+      key: "OBLIGATION",
+      label: isIncome ? `You'll owe ${name} ${money(settleLeftover)}` : `${name} will owe you ${money(settleLeftover)}`,
+      hint: "Recorded as a new obligation you can settle later",
+    },
+    { key: "GIFT", label: "Gift — nothing owed", hint: isIncome ? "Recorded as income from them" : "Recorded as money spent on them" },
+    {
+      key: "ADVANCE",
+      label: "Hold as advance credit",
+      hint: isIncome ? "Kept against their future charges" : "Credit sitting with them for your future dues",
+    },
+  ];
+
+  const choice = (selected: boolean, disabled?: boolean) =>
+    cn(
+      "flex w-full flex-col items-start gap-0.5 rounded-xl border px-3 py-2 text-left transition-colors",
+      selected ? "border-2 border-primary bg-primary/5 px-[11px] py-[7px]" : "hover:bg-accent",
+      disabled && "cursor-not-allowed opacity-50 hover:bg-transparent",
+    );
+
   return (
     <div className="mx-auto max-w-md space-y-4 p-4 pb-8">
       {showTitle && <h1 className="text-lg font-semibold">{isIncome ? "Record income" : "Record expense"}</h1>}
@@ -281,22 +464,52 @@ export function AlertRecordForm({
       <fieldset className="space-y-2">
         <legend className="mb-2 text-xs font-medium">Record as</legend>
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-          {kinds.map((k) => (
-            <button
-              key={k.key}
-              type="button"
-              aria-pressed={kind === k.key}
-              onClick={() => setKind(k.key)}
-              className={cn(
-                "flex min-h-14 flex-col items-start gap-0.5 rounded-xl border px-3 py-2 text-left transition-colors",
-                kind === k.key ? "border-2 border-primary bg-primary/5 px-[11px] py-[7px]" : "hover:bg-accent",
-              )}
-            >
-              <span className="text-sm font-semibold">{k.label}</span>
-              <span className="text-[11px] text-muted-foreground">{k.hint}</span>
-            </button>
-          ))}
+          {kinds.map((k) => {
+            const on = k.key === kind || (isTransfer && (k.key === "transfer" || k.key === "contact"));
+            return (
+              <button
+                key={k.key}
+                type="button"
+                aria-pressed={on}
+                onClick={() => setKind(k.key)}
+                className={cn(
+                  "flex min-h-14 flex-col items-start gap-0.5 rounded-xl border px-3 py-2 text-left transition-colors",
+                  on ? "border-2 border-primary bg-primary/5 px-[11px] py-[7px]" : "hover:bg-accent",
+                )}
+              >
+                <span className="text-sm font-semibold">{k.label}</span>
+                <span className="text-[11px] text-muted-foreground">{k.hint}</span>
+              </button>
+            );
+          })}
         </div>
+        {isTransfer && (
+          <div className="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1" role="radiogroup" aria-label="Transfer with">
+            {(
+              [
+                ["transfer", "Between my accounts"],
+                ["contact", isIncome ? "From someone" : "To someone"],
+              ] as const
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                role="radio"
+                aria-checked={kind === k}
+                onClick={() => {
+                  setKind(k);
+                  setTransferWith(k);
+                }}
+                className={cn(
+                  "rounded-md px-2 py-1.5 text-xs font-medium transition-colors",
+                  kind === k ? "bg-background shadow-sm" : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
       </fieldset>
 
       <div className="grid grid-cols-2 gap-3">
@@ -312,7 +525,7 @@ export function AlertRecordForm({
 
       <label className="block">
         <span className="text-xs font-medium">
-          {kind === "transfer" ? (isIncome ? "Received into" : "Sent from") : isIncome ? "To account" : "Pay from"}
+          {isTransfer ? (isIncome ? "Received into" : "Sent from") : isIncome ? "To account" : "Pay from"}
         </span>
         <div className="mt-1">
           <NativeSelect
@@ -324,11 +537,14 @@ export function AlertRecordForm({
             searchPlaceholder="Search accounts & cards…"
           />
         </div>
-        {!a.source && (
+        {a.sourceNote && !source ? (
+          <span className="mt-1 block text-[11px] text-amber-600 dark:text-amber-400">{a.sourceNote}</span>
+        ) : !a.source ? (
           <span className="mt-1 block text-[11px] text-muted-foreground">
             Remembered for {a.sourceLabel} — later alerts from it fill this in.
           </span>
-        )}
+        ) : null}
+        {short && payer === own && <span className="mt-1 block text-[11px] text-destructive">{short}</span>}
       </label>
 
       {kind === "transfer" && (
@@ -345,6 +561,7 @@ export function AlertRecordForm({
                 searchPlaceholder="Search accounts…"
               />
             </div>
+            {short && payer !== own && <span className="mt-1 block text-[11px] text-destructive">{short}</span>}
           </label>
           {pairFits && (
             <label className="flex items-start gap-2 rounded-xl border border-sky-500/40 bg-sky-500/10 p-3 text-sm">
@@ -367,6 +584,82 @@ export function AlertRecordForm({
               </button>
               .
             </p>
+          )}
+        </div>
+      )}
+
+      {kind === "contact" && (
+        <div className="space-y-3">
+          <label className="block">
+            <span className="text-xs font-medium">{isIncome ? "From (person)" : "To (person)"}</span>
+            <div className="mt-1">
+              <NativeSelect
+                value={contactId}
+                onChange={(id) => {
+                  setContactId(id);
+                  setPurpose(purposeFor(view, id));
+                  setLeftoverKind("");
+                }}
+                options={contactOptions}
+                placeholder="Pick a contact"
+                searchable
+                searchPlaceholder="Search contacts…"
+              />
+            </div>
+            {view.contacts.length === 0 && (
+              <span className="mt-1 block text-[11px] text-muted-foreground">Add the person on the Contacts page first.</span>
+            )}
+          </label>
+          {contact && (
+            <fieldset className="space-y-2" role="radiogroup">
+              <legend className="mb-1 text-xs font-medium">What is it?</legend>
+              {purposes.map((p) => (
+                <button
+                  key={p.key}
+                  type="button"
+                  role="radio"
+                  aria-checked={purpose === p.key}
+                  disabled={p.disabled}
+                  onClick={() => setPurpose(p.key)}
+                  className={choice(purpose === p.key, p.disabled)}
+                >
+                  <span className="text-sm font-semibold">{p.label}</span>
+                  <span className="text-[11px] text-muted-foreground">{p.hint}</span>
+                </button>
+              ))}
+            </fieldset>
+          )}
+          {contact && purpose === "settle" && owedThisWay > 0.005 && (
+            <div className="space-y-2 rounded-xl border bg-muted/30 p-3 text-sm">
+              {needsLeftover ? (
+                <>
+                  <p>
+                    Clears all {money(owedThisWay)}. The extra <b>{money(settleLeftover)}</b> is:
+                  </p>
+                  <div className="space-y-2" role="radiogroup">
+                    {leftoverOptions.map((o) => (
+                      <button
+                        key={o.key}
+                        type="button"
+                        role="radio"
+                        aria-checked={leftoverKind === o.key}
+                        onClick={() => setLeftoverKind(o.key)}
+                        className={cn(choice(leftoverKind === o.key), "bg-background")}
+                      >
+                        <span className="text-sm font-medium">{o.label}</span>
+                        <span className="text-[11px] text-muted-foreground">{o.hint}</span>
+                      </button>
+                    ))}
+                  </div>
+                </>
+              ) : amtNum + 0.005 < owedThisWay ? (
+                <p>
+                  Clears {money(amtNum)} of the {money(owedThisWay)}, oldest first — {money(round2(owedThisWay - amtNum))} stays owed.
+                </p>
+              ) : (
+                <p>Clears everything {isIncome ? `${name} owes you` : `you owe ${name}`}.</p>
+              )}
+            </div>
           )}
         </div>
       )}
@@ -406,7 +699,15 @@ export function AlertRecordForm({
           value={description}
           onChange={(e) => setDescription(e.target.value)}
           maxLength={200}
-          placeholder={kind !== "expense" ? "e.g. Moved to savings" : isIncome ? "What's it for?" : "What did you spend on?"}
+          placeholder={
+            kind === "contact"
+              ? "e.g. Rent share, hand loan"
+              : kind !== "expense"
+                ? "e.g. Moved to savings"
+                : isIncome
+                  ? "What's it for?"
+                  : "What did you spend on?"
+          }
         />
       </label>
 
@@ -448,7 +749,7 @@ export function AlertRecordForm({
       {error && <p className="text-sm text-destructive">{error}</p>}
 
       <div className="flex gap-2">
-        <Button className="flex-1" disabled={busy} onClick={() => submit("record")}>
+        <Button className="flex-1" disabled={busy || !!short} onClick={() => submit("record")}>
           {busy
             ? "Saving…"
             : kind === "transfer"
@@ -457,7 +758,15 @@ export function AlertRecordForm({
                 : "Save transfer"
               : kind === "card"
                 ? "Save card payment"
-                : "Save"}
+                : kind === "contact"
+                  ? purpose === "settle"
+                    ? "Save repayment"
+                    : purpose === "owed"
+                      ? isIncome
+                        ? "Save · you owe them"
+                        : "Save · they owe you"
+                      : "Save transfer"
+                  : "Save"}
         </Button>
         <Button variant="outline" disabled={busy} onClick={() => submit("skip")}>
           Skip

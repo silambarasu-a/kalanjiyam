@@ -6,7 +6,10 @@ export const formSubmitSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("record"),
     source: z.string().regex(/^(account|card):[0-9a-f-]{36}$/, "Pick an account or card"),
-    kind: z.enum(["expense", "transfer", "card"]).optional(),
+    kind: z.enum(["expense", "transfer", "card", "contact"]).optional(),
+    contactId: z.string().uuid("Pick the contact").optional(),
+    purpose: z.enum(["owed", "settle", "none"]).optional(),
+    leftover: z.enum(["OBLIGATION", "GIFT", "ADVANCE"]).optional(),
     other: z.string().regex(/^account:[0-9a-f-]{36}$/, "Pick the other account").optional(),
     cardId: z.string().uuid("Pick the credit card you paid").optional(),
     closePairId: z.string().uuid().optional(),
