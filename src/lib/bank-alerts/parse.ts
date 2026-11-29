@@ -508,7 +508,24 @@ export function sourceKeyOf(p: Pick<ParsedTransaction, "bank" | "instrument" | "
   return `${p.bank}|${p.instrument}|${p.last4 ?? ""}`;
 }
 
-export function describeSource(p: Pick<ParsedTransaction, "bank" | "instrument" | "last4">): string {
+/** Brokers, depositories and fund registrars whose emails are read too (parse-invest.ts). */
+const OTHER_SENDER_LABEL: Record<string, string> = {
+  ZERODHA: "Zerodha",
+  CDSL: "CDSL",
+  NSE: "NSE",
+  BSE: "BSE",
+  CAMS: "CAMS",
+  KFINTECH: "KFintech",
+};
+
+/** "HDFC", "Zerodha" — whoever sent an alert, by its stored code. */
+export function senderLabel(code: string): string {
+  return (BANK_LABEL as Record<string, string>)[code] ?? OTHER_SENDER_LABEL[code] ?? code;
+}
+
+export function describeSource(p: { bank: string; instrument: string | null; last4: string | null }): string {
+  // A Coin mutual fund allotment, read from Zerodha's email.
+  if (p.instrument === "MF") return `${senderLabel(p.bank)} Coin`;
   const what =
     p.instrument === "ACCOUNT"
       ? "A/c"
@@ -517,5 +534,5 @@ export function describeSource(p: Pick<ParsedTransaction, "bank" | "instrument" 
         : p.instrument === "DEBIT_CARD"
           ? "Debit Card"
           : "Card";
-  return `${BANK_LABEL[p.bank]} ${what}${p.last4 ? ` ••${p.last4}` : ""}`;
+  return `${senderLabel(p.bank)} ${what}${p.last4 ? ` ••${p.last4}` : ""}`;
 }

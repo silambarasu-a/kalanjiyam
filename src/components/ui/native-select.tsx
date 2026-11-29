@@ -211,7 +211,9 @@ export function NativeSelect({
               className={cn("h-2 w-2 shrink-0 rounded-full", o.dotClassName)}
             />
           )}
-          <span className="flex-1 whitespace-nowrap">
+          {/* A long name truncates rather than pushing the hint (often a
+              balance) out of the menu. */}
+          <span className="min-w-0 flex-1 truncate" title={o.label}>
             {o.label}
             {o.favorite && (
               <Star
@@ -222,11 +224,11 @@ export function NativeSelect({
             {o.meta && <span className="ml-1.5 text-muted-foreground">· {o.meta}</span>}
           </span>
           {o.hint && (
-            <span className="text-[10px] uppercase tracking-widest text-muted-foreground">
+            <span className="shrink-0 text-[10px] uppercase tracking-widest text-muted-foreground">
               {o.hint}
             </span>
           )}
-          {value === o.value && <Check className="h-4 w-4 text-primary" />}
+          {value === o.value && <Check className="h-4 w-4 shrink-0 text-primary" />}
         </button>
       </li>
     );
@@ -255,7 +257,9 @@ export function NativeSelect({
           )}
           <span
             className={cn(
-              "flex-1 truncate",
+              // min-w-0: a flex item won't shrink below its text otherwise,
+              // and a long label would widen the trigger instead of truncating.
+              "min-w-0 flex-1 truncate",
               (loading || !display) && "text-muted-foreground",
             )}
           >

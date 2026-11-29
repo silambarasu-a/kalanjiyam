@@ -13,6 +13,7 @@ import { allocateShares, parseReply, type ReplyMember } from "../src/lib/bank-al
 import { categoryFromPayee, contactFromPayee, matchCategory, matchContact } from "../src/lib/bank-alerts/match";
 import { verifyInitData } from "../src/lib/bank-alerts/telegram";
 import { cardPostingAccount } from "../src/lib/bank-alerts/funds";
+import { fundFit, parseInvestEmail, pickHolding } from "../src/lib/bank-alerts/parse-invest";
 import { findPairs, hintFromPayee, nameWords, walletPhrase, type InsightAlert } from "../src/lib/bank-alerts/insights";
 import { createHmac } from "node:crypto";
 
@@ -394,6 +395,74 @@ test("which account a card's money moves through", () => {
   assert.equal(cardPostingAccount({ kind: "DEBIT", accountId: "own", parentAccountId: "bank" }), "own");
   assert.equal(cardPostingAccount({ kind: "DEBIT", accountId: null, parentAccountId: null }), null);
   assert.equal(cardPostingAccount({ kind: "CREDIT", accountId: null, parentAccountId: "bank" }), null);
+});
+
+test("Coin allotment reports and the other investment emails", () => {
+  const coin = (body: string, date = "06-10-2026") =>
+    parseInvestEmail({
+      sender: "Coin by Zerodha <noreply-coin@qmailer.zerodha.net>",
+      subject: `Coin by Zerodha - Allotment report - ${date}`,
+      body,
+    });
+  const one = coin(`Hi Asha (AB1234),
+Here are your latest mutual fund updates.
+Allotment success
+Fund
+Amount
+PARAG PARIKH FLEXI CAP FUND - DIRECT PLAN GROWTH
+Folio no.: 11112222, NAV: ₹88.76 Stamp Duty: ₹0.1
+₹1,999.90
+22.531 units
+Best, Team Zerodha`);
+  assert.equal(one?.kind, "MF_BUY");
+  if (one?.kind !== "MF_BUY") return;
+  assert.equal(one.occurredOn, "2026-10-06");
+  assert.deepEqual(one.funds, [
+    { fund: "PARAG PARIKH FLEXI CAP FUND - DIRECT PLAN GROWTH", folio: "11112222", nav: 88.76, units: 22.531, invested: 1999.9, stampDuty: 0.1, total: 2000 },
+  ]);
+  // Two funds in one report; a folio with a slash.
+  const two = coin(`Allotment success Fund Amount
+ICICI PRUDENTIAL MULTI-ASSET FUND - DIRECT PLAN - GROWTH Folio no.: 3333/61, NAV: ₹908.5 Stamp Duty: ₹0.25 ₹4999.75 5.503 units
+HDFC FLEXI CAP FUND-DIRECT PLAN-GROWTH OPTION Folio no.: 4444/14, NAV: ₹2300.26 Stamp Duty: ₹0.05 ₹999.95 0.435 units
+Best, Team Zerodha`, "05-08-2026");
+  assert.equal(two?.kind === "MF_BUY" && two.funds.length, 2);
+  if (two?.kind === "MF_BUY") {
+    assert.equal(two.funds[0].total, 5000);
+    assert.equal(two.funds[1].fund, "HDFC FLEXI CAP FUND-DIRECT PLAN-GROWTH OPTION");
+    assert.equal(two.funds[1].total, 1000);
+  }
+  // Everything else from these senders is set aside, with a reason.
+  const ignored = (sender: string, subject: string, body = "") => {
+    const p = parseInvestEmail({ sender, subject, body });
+    assert.equal(p?.kind, "IGNORED", subject);
+    return p?.kind === "IGNORED" ? p.reason : "";
+  };
+  assert.match(ignored("noreply-cashier@mailer.zerodha.com", "₹2,800.00 added to your Zerodha account"), /bank alert/);
+  assert.match(ignored("noreply-coin@qmailer.zerodha.net", "Coin by Zerodha — Updates — 02-09-2026", "SIP mandate order"), /nothing moved/);
+  assert.match(ignored("no-reply-contract-notes@reportsmailer.zerodha.net", "Combined Equity Contract Note for AB1234"), /PAN/);
+  assert.match(ignored("services@cdslindia.co.in", "Transactions In Your Demat Account"), /Demat/);
+  assert.match(ignored("nse-direct@nse.co.in", "Trades executed at NSE"), /contract note/);
+  assert.match(ignored("enq_h@camsonline.com", "Monthly Portfolio of Schemes"), /Fund house/);
+  // A bank email isn't an investment email.
+  assert.equal(parseInvestEmail({ sender: "alerts@hdfcbank.bank.in", subject: "Alert", body: "" }), null);
+});
+
+test("an allotted fund finds its holding", () => {
+  const holdings = [
+    { id: "a", name: "ICICI Prudential Multi-Asset Fund - Direct Plan - Growth", folio: null },
+    { id: "b", name: "HDFC Flexi Cap Fund - Growth Plan", folio: null },
+    { id: "c", name: "Axis Bluechip Fund - Regular Plan - Growth", folio: "9999" },
+  ];
+  const fund = (name: string, folio: string | null = null) =>
+    ({ fund: name, folio, nav: 1, units: 1, invested: 1, stampDuty: 0, total: 1 });
+  assert.equal(pickHolding(fund("ICICI PRUDENTIAL MULTI-ASSET FUND - DIRECT PLAN - GROWTH"), holdings)?.id, "a");
+  assert.equal(pickHolding(fund("HDFC FLEXI CAP FUND-DIRECT PLAN-GROWTH OPTION"), holdings)?.id, "b");
+  assert.equal(pickHolding(fund("PARAG PARIKH FLEXI CAP FUND - DIRECT PLAN GROWTH"), holdings), null);
+  // A Direct plan is never a Regular holding, a Growth never an IDCW…
+  assert.equal(pickHolding(fund("AXIS BLUECHIP FUND - DIRECT PLAN - GROWTH"), holdings), null);
+  assert.equal(fundFit("Axis Bluechip Fund - Growth", "AXIS BLUECHIP FUND - IDCW"), null);
+  // …unless the folio says so.
+  assert.equal(pickHolding(fund("AXIS BLUECHIP FUND - DIRECT PLAN - GROWTH", "9999"), holdings)?.id, "c");
 });
 
 console.log(`✓ ${passed} bank-alert checks passed`);

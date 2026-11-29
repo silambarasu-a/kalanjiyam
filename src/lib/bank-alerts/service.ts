@@ -30,10 +30,10 @@ import {
 import { resolveFarmParentCategoryIds } from "@/lib/farm-categories";
 import { checkTransactionEditAllowed } from "@/lib/transaction-edit-lock";
 import {
-  BANK_LABEL,
   describeSource,
   istDate,
   parseAlert,
+  senderLabel,
   sourceKeyOf,
   type BankCode,
   type Instrument,
@@ -50,6 +50,10 @@ import {
   type CategoryRow,
 } from "./match";
 import { cardPostingAccount, contactBalances, fundingView, mapLimit, shortfall, UNLINKED_DEBIT_CARD } from "./funds";
+import { fundFit, parseInvestEmail, pickHolding, type FundAllotment, type ParsedInvest } from "./parse-invest";
+import { recordInvestmentBuy } from "@/lib/investment-buy";
+import { loadAmfiSchemes } from "@/lib/amfi";
+import { assertWalletCanPay } from "@/lib/brokerage-wallet";
 import { findPairs, hintFromPayee, nameWords, walletPhrase, type HintKind, type InsightAlert, type Pair } from "./insights";
 import { SKIP_REASONS, type SkipReason } from "./labels";
 import * as tg from "./telegram";
@@ -435,6 +439,8 @@ function splitSummary(
 }
 
 async function renderAlert(a: AlertWithView): Promise<{ html: string; keyboard: tg.Keyboard }> {
+  const fund = fundDetails(a.details);
+  if (fund) return renderFundAlert(a, fund);
   const amount = a.amount == null ? null : Number(a.amount);
   const lines: string[] = [];
   const head =
@@ -574,8 +580,9 @@ export async function ingestAlerts(
       results.push({ messageId: msg.messageId, status: "ALREADY_SEEN", alertId: seen.id });
       continue;
     }
-    const parsed = parseAlert(msg);
-    const result = await storeAlert(conn, actor, msg, parsed).catch(async (e) => {
+    const invest = parseInvestEmail(msg);
+    const stored = invest ? storeInvestAlerts(conn, actor, msg, invest) : storeAlert(conn, actor, msg, parseAlert(msg));
+    const result = await stored.catch(async (e) => {
       if ((e as { code?: string }).code !== "P2002") throw e;
       const row = await prisma.bankAlert.findUnique({
         where: { connectionId_messageId: { connectionId: conn.id, messageId: msg.messageId } },
@@ -809,7 +816,9 @@ async function prepareRecord(conn: Conn, alertId: string): Promise<Prepared> {
     });
     if (!account || account.workspaceId !== actor.workspaceId) throw new ReplyError("That account no longer exists.");
     if (!canAccessRecord(actor.session, account)) throw new ReplyError("You don't have access to that account.");
-    if (account.kind === "BROKERAGE") throw new ReplyError("Brokerage wallets take trades and transfers only — record this one in the app.");
+    if (account.kind === "BROKERAGE" && !fundDetails(alert.details)) {
+      throw new ReplyError("Brokerage wallets take trades and transfers only — record this one in the app.");
+    }
   }
   return {
     actor,
@@ -956,6 +965,9 @@ async function recordFromReply(
   reply: { title: string; description: string; members: ReplyMember[] },
 ): Promise<{ html: string; keyboard?: tg.Keyboard }> {
   const prep = await prepareRecord(conn, alertId);
+  if (fundDetails(prep.alert.details)) {
+    throw new ReplyError("Tap <b>📝 Fill in</b> to record this purchase — it needs the holding and units, which a text reply can't carry.");
+  }
   if (prep.type === "INCOME" && reply.members.length > 0) {
     throw new ReplyError(
       "Members can only be split on a debit. Reply with just <code>title | description</code>, or Skip and record it in the app (e.g. as money a contact paid back).",
@@ -1158,8 +1170,11 @@ export async function formView(conn: Conn, alertId: string) {
   // contact's — unless the payee reads like a shop the category list knows.
   const byName = prefill.note?.startsWith("Filled in") || prefill.categoryId ? null : contactFromPayee(readablePayee(a.counterparty), contacts);
   const suggestedContact = known(lastContact) ?? byName?.id ?? null;
-  const defaultKind =
-    insight.hint === "card" && type === "EXPENSE" && !a.cardId
+  const fund = fundDetails(a.details);
+  const invest = fund ? await fundFormView(conn, actor, a, fund) : null;
+  const defaultKind = fund
+    ? "invest"
+    : insight.hint === "card" && type === "EXPENSE" && !a.cardId
       ? "card"
       : transferLike
         ? "transfer"
@@ -1177,10 +1192,12 @@ export async function formView(conn: Conn, alertId: string) {
           label: `${c.name}${c.last4 ? ` ••${c.last4}` : ""}`,
           due: funding.cardDue[c.id] ?? 0,
         })),
-      canCardPay: type === "EXPENSE" && !a.cardId,
+      canCardPay: type === "EXPENSE" && !a.cardId && !fund,
       suggestedContact,
+      /** A Coin allotment: what was bought, and where it can go. */
+      invest,
       pair:
-        insight.pair?.kind === "transfer"
+        !fund && insight.pair?.kind === "transfer"
           ? {
               id: insight.pair.alert.id,
               amount: Number(insight.pair.alert.amount),
@@ -1242,7 +1259,7 @@ export type FormSubmit =
        * from another of the user's accounts, a credit card bill, or money
        * sent to or received from a contact.
        */
-      kind?: "expense" | "transfer" | "card" | "contact";
+      kind?: "expense" | "transfer" | "card" | "contact" | "invest";
       /** Contact: who the money went to or came from. */
       contactId?: string;
       /**
@@ -1253,6 +1270,11 @@ export type FormSubmit =
       purpose?: "owed" | "settle" | "none";
       /** Settle: what the part beyond what was owed is. */
       leftover?: "OBLIGATION" | "GIFT" | "ADVANCE";
+      /** Coin allotment: the holding it goes into, or "new". */
+      investmentId?: string;
+      /** Coin allotment: units bought and the NAV, as edited. */
+      units?: number;
+      price?: number;
       /** Transfer: the account on the other side ("account:<id>"). */
       other?: string;
       /** Card payment: the credit card paid. */
@@ -1323,6 +1345,9 @@ export async function formSubmit(conn: Conn, alertId: string, body: FormSubmit):
   }
   if (body.kind === "contact") {
     return recordContact(conn, prep, body, date);
+  }
+  if (fundDetails(prep.alert.details)) {
+    return recordFundBuy(conn, prep, body, date);
   }
 
   let category: CategoryRow | null = null;
@@ -1439,17 +1464,21 @@ async function applySource(
       where: { id: key.slice(8) },
       select: { id: true, workspaceId: true, kind: true, active: true, ownerUserId: true, sharedWithUserIds: true },
     });
+    // A brokerage wallet pays only for the funds held in it — a Coin
+    // allotment's, never a bank alert's — and isn't remembered as the
+    // account later Coin purchases come from.
+    const wallet = account?.kind === "BROKERAGE";
     if (
       !account ||
       !account.active ||
-      account.kind === "BROKERAGE" ||
+      (wallet && !fundDetails(alert.details)) ||
       account.workspaceId !== actor.workspaceId ||
       !canAccessRecord(actor.session, account)
     ) {
       return { error: "Account not found." };
     }
     target = { accountId: account.id, cardId: null };
-    if (alert.sourceKey) await rememberSource(conn.id, alert.sourceKey, { accountId: account.id });
+    if (alert.sourceKey && !wallet) await rememberSource(conn.id, alert.sourceKey, { accountId: account.id });
   } else {
     return { error: "Pick an account or card." };
   }
@@ -1459,19 +1488,22 @@ async function applySource(
       connectionId: conn.id,
       OR: [
         { id: alert.id },
-        ...(alert.sourceKey
+        ...(alert.sourceKey && !(target.accountId && (await isWallet(target.accountId)))
           ? [{ sourceKey: alert.sourceKey, status: BankAlertStatus.PENDING, accountId: null, cardId: null }]
           : []),
       ],
     },
-    select: { id: true, amount: true, direction: true, occurredOn: true },
+    select: { id: true, amount: true, direction: true, occurredOn: true, receivedAt: true, details: true },
   });
   for (const s of pending) {
-    const dup = await findDuplicate(actor.workspaceId, target, {
-      amount: Number(s.amount),
-      direction: s.direction!,
-      occurredOn: s.occurredOn?.toISOString().slice(0, 10) ?? null,
-    } as ParsedTransaction);
+    const fund = fundDetails(s.details);
+    const dup = fund
+      ? await fundDuplicate(actor.workspaceId, fund.holdingId, fund, s.occurredOn ?? s.receivedAt)
+      : await findDuplicate(actor.workspaceId, target, {
+          amount: Number(s.amount),
+          direction: s.direction!,
+          occurredOn: s.occurredOn?.toISOString().slice(0, 10) ?? null,
+        } as ParsedTransaction);
     await prisma.bankAlert.update({
       where: { id: s.id },
       data: {
@@ -1483,6 +1515,11 @@ async function applySource(
     await pushAlert(s.id).catch((e) => console.warn("[bank-alerts] refresh failed", e));
   }
   return { ok: true };
+}
+
+async function isWallet(accountId: string): Promise<boolean> {
+  const a = await prisma.account.findUnique({ where: { id: accountId }, select: { kind: true } });
+  return a?.kind === "BROKERAGE";
 }
 
 async function pickSource(
@@ -1748,7 +1785,7 @@ export function toInsight(r: Pick<InsightRow, "id" | "direction" | "amount" | "a
 export function sourceLabelOf(r: { bank: string | null; instrument: string | null; last4: string | null; sender: string }): string {
   if (!r.bank) return r.sender;
   // An email no rule could read names its bank, not an account or card.
-  if (!r.instrument) return `${BANK_LABEL[r.bank as BankCode] ?? r.bank} email`;
+  if (!r.instrument) return `${senderLabel(r.bank)} email`;
   return describeSource({ bank: r.bank as BankCode, instrument: r.instrument as Instrument, last4: r.last4 });
 }
 
@@ -2126,6 +2163,511 @@ async function recordContact(
   if (conn.telegramChatId) {
     await tg
       .sendMessage(conn.telegramChatId, `✅ ${esc(message)}`, { replyTo: alert.telegramMessageId ?? undefined })
+      .catch((e) => console.warn("[bank-alerts] confirmation failed", e));
+  }
+  return { status: "RECORDED", message };
+}
+
+// ── investment emails: Coin mutual fund allotments ──────────────────────
+
+/** A Coin allotment's numbers, kept on the alert. */
+type FundDetails = FundAllotment & { type: "MF_BUY"; holdingId: string | null };
+
+function fundDetails(d: Prisma.JsonValue | null | undefined): FundDetails | null {
+  if (!d || typeof d !== "object" || Array.isArray(d)) return null;
+  return (d as { type?: unknown }).type === "MF_BUY" ? (d as unknown as FundDetails) : null;
+}
+
+/** Every Coin purchase remembers the account it was paid from under this one key. */
+const FUND_SOURCE_KEY = "ZERODHA|MF|";
+
+function jsonObject(v: Prisma.JsonValue | null | undefined): Record<string, Prisma.JsonValue> {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, Prisma.JsonValue>) : {};
+}
+
+function metaString(meta: Prisma.JsonValue | null | undefined, key: string): string | null {
+  const v = jsonObject(meta)[key];
+  return typeof v === "string" && v ? v : null;
+}
+
+type FundHolding = {
+  id: string;
+  name: string;
+  units: number;
+  folio: string | null;
+  walletId: string | null;
+  walletName: string | null;
+};
+
+/** The rupee mutual fund holdings a Coin purchase can go into. */
+async function fundHoldings(actor: Actor): Promise<FundHolding[]> {
+  const rows = await prisma.investment.findMany({
+    where: {
+      workspaceId: actor.workspaceId,
+      active: true,
+      kind: { in: ["MUTUAL_FUND", "SIP"] },
+      AND: [{ OR: [{ currency: null }, { currency: "INR" }] }, visibilityFilter(actor.session, actor.ownOnly)],
+    },
+    select: {
+      id: true,
+      name: true,
+      quantity: true,
+      metadata: true,
+      brokerageAccountId: true,
+      brokerageAccount: { select: { name: true } },
+    },
+    orderBy: { name: "asc" },
+  });
+  return rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    units: Number(r.quantity ?? 0),
+    folio: metaString(r.metadata, "folio"),
+    walletId: r.brokerageAccountId,
+    walletName: r.brokerageAccount?.name ?? null,
+  }));
+}
+
+const DAY_MS = 86_400_000;
+
+/** A buy of this fund already in the books around that day — entered by hand or from a reminder. */
+async function fundDuplicate(
+  workspaceId: string,
+  holdingId: string | null,
+  fund: FundAllotment,
+  day: Date,
+): Promise<string | null> {
+  if (!holdingId) return null;
+  const t = await prisma.transaction.findFirst({
+    where: {
+      workspaceId,
+      investmentId: holdingId,
+      investmentAction: "BUY",
+      date: { gte: new Date(day.getTime() - 7 * DAY_MS), lte: new Date(day.getTime() + 7 * DAY_MS) },
+      // Unlike a bank debit, the same units of the same fund twice in a week
+      // is the same purchase — even one an earlier alert recorded.
+      OR: [{ investmentQty: fund.units }, { amount: fund.total }, { amount: fund.invested }],
+    },
+    select: { date: true, amount: true },
+  });
+  return t ? `Already in the books: ${inr(Number(t.amount))} into this fund on ${dayLabel(t.date)}` : null;
+}
+
+/** The SIP instalment reminder an allotment on `day` pays. */
+async function sipReminderFor(workspaceId: string, investmentId: string, day: Date) {
+  return prisma.investmentReminder.findFirst({
+    where: {
+      workspaceId,
+      investmentId,
+      kind: "SIP_BUY",
+      status: "UPCOMING",
+      dueDate: { gte: new Date(day.getTime() - 12 * DAY_MS), lte: new Date(day.getTime() + 5 * DAY_MS) },
+    },
+    orderBy: { dueDate: "asc" },
+    select: { id: true, dueDate: true },
+  });
+}
+
+/** The "Mutual Fund" investment category — the workspace's own first. */
+async function fundCategoryId(actor: Actor): Promise<string | null> {
+  const rows = await prisma.category.findMany({
+    where: {
+      types: { has: "INVESTMENT" },
+      name: { equals: "Mutual Fund", mode: "insensitive" },
+      OR: [{ workspaceId: null, isDefault: true }, { workspaceId: actor.workspaceId }],
+    },
+    select: { id: true, workspaceId: true },
+  });
+  return (rows.find((r) => r.workspaceId) ?? rows[0])?.id ?? null;
+}
+
+/**
+ * The AMFI scheme a fund's name is — its code values the new holding, and its
+ * official name titles it. Null when AMFI can't be reached or two fit.
+ */
+async function amfiSchemeFor(fund: string): Promise<{ code: string; name: string } | null> {
+  try {
+    const schemes = await Promise.race([
+      loadAmfiSchemes(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("AMFI timed out")), 8000)),
+    ]);
+    let best: typeof schemes = [];
+    let bestFit = Infinity;
+    for (const sc of schemes) {
+      const fit = fundFit(sc.name, fund);
+      if (fit == null) continue;
+      if (fit < bestFit) {
+        best = [sc];
+        bestFit = fit;
+      } else if (fit === bestFit) best.push(sc);
+    }
+    return best.length === 1 ? { code: best[0].schemeCode, name: best[0].name } : null;
+  } catch (e) {
+    console.warn("[bank-alerts] AMFI lookup failed", e);
+    return null;
+  }
+}
+
+/** "PARAG PARIKH FLEXI CAP FUND - DIRECT PLAN GROWTH" → "Parag Parikh Flexi Cap Fund - Direct Plan Growth". */
+function titleCaseFund(name: string): string {
+  return name.toLowerCase().replace(/\b([a-z])/g, (c) => c.toUpperCase()).replace(/\bIdcw\b/g, "IDCW");
+}
+
+/** Words of a bank payee that say the money went into an investment. */
+const INVEST_PAYEE = /zerodha|coin|iccl|indian clearing|clearing corp|nsccl|nse clearing|\bbse\b|\bnse\b|mutual|\bamc\b|cams|kfin|bsestar|groww|kuvera|upstox|paytm money/i;
+
+/** A pending bank debit for the same money: the purchase seen from the bank's side. */
+async function fundBankPair(
+  conn: { id: string },
+  a: { id: string; receivedAt: Date; occurredOn: Date | null },
+  fund: FundAllotment,
+): Promise<{ id: string; label: string; accountKey: string | null } | null> {
+  const day = (a.occurredOn ?? a.receivedAt).getTime();
+  const rows = await prisma.bankAlert.findMany({
+    where: {
+      connectionId: conn.id,
+      id: { not: a.id },
+      status: { in: [BankAlertStatus.PENDING, BankAlertStatus.DUPLICATE] },
+      direction: "DEBIT",
+      instrument: { not: "MF" },
+      amount: { in: [fund.total, fund.invested] },
+      receivedAt: { gte: new Date(day - 3 * DAY_MS), lte: new Date(day + 5 * DAY_MS) },
+    },
+    select: { id: true, amount: true, counterparty: true, receivedAt: true, accountId: true, bank: true, instrument: true, last4: true, sender: true },
+    orderBy: { receivedAt: "asc" },
+  });
+  const hit = rows.find((r) => INVEST_PAYEE.test(r.counterparty ?? "")) ?? (rows.length === 1 && !rows[0].counterparty ? rows[0] : null);
+  if (!hit) return null;
+  return {
+    id: hit.id,
+    label: `−${inr(Number(hit.amount))} from ${sourceLabelOf(hit)}${hit.counterparty ? ` to ${hit.counterparty}` : ""} · ${dayLabel(hit.receivedAt)}`,
+    accountKey: hit.accountId ? `account:${hit.accountId}` : null,
+  };
+}
+
+/** Store a Zerodha / CDSL / NSE / BSE / registrar email: Coin allotments one alert per fund, the rest set aside. */
+async function storeInvestAlerts(
+  conn: { id: string; workspaceId: string; telegramChatId: string | null },
+  actor: Actor,
+  msg: IngestMessage,
+  parsed: ParsedInvest,
+): Promise<IngestResult> {
+  const base = {
+    workspaceId: conn.workspaceId,
+    connectionId: conn.id,
+    sender: msg.sender.slice(0, 200),
+    subject: msg.subject.slice(0, 300),
+    receivedAt: new Date(msg.receivedAt),
+  };
+  if (parsed.kind === "IGNORED") {
+    const row = await prisma.bankAlert.create({
+      data: { ...base, messageId: msg.messageId, status: BankAlertStatus.IGNORED, note: parsed.reason, bank: parsed.sender },
+    });
+    return { messageId: msg.messageId, status: row.status, alertId: row.id, note: parsed.reason };
+  }
+
+  const holdings = await fundHoldings(actor);
+  const saved = await prisma.bankAlertSource.findUnique({
+    where: { connectionId_sourceKey: { connectionId: conn.id, sourceKey: FUND_SOURCE_KEY } },
+    select: { accountId: true },
+  });
+  const day = ymdToDate(parsed.occurredOn ?? istDate(msg.receivedAt));
+  let first: IngestResult | null = null;
+  for (const [i, fund] of parsed.funds.entries()) {
+    const holding = pickHolding(fund, holdings);
+    // A fund held in a brokerage is bought from its wallet; anything else
+    // from the account Coin purchases were last paid from.
+    const accountId = holding?.walletId ?? saved?.accountId ?? null;
+    const duplicate = await fundDuplicate(conn.workspaceId, holding?.id ?? null, fund, day);
+    const options = accountId ? [] : (await sourceOptionsFor(actor, "ACCOUNT")).map((o) => o.key);
+    const row = await prisma.bankAlert.create({
+      data: {
+        ...base,
+        // One email can allot several funds: each is its own alert.
+        messageId: i === 0 ? msg.messageId : `${msg.messageId}#${i + 1}`,
+        status: duplicate ? BankAlertStatus.DUPLICATE : BankAlertStatus.PENDING,
+        note: duplicate,
+        excerpt: parsed.excerpt,
+        bank: parsed.sender,
+        instrument: "MF",
+        sourceKey: FUND_SOURCE_KEY,
+        direction: "DEBIT",
+        amount: fund.total,
+        occurredOn: day,
+        counterparty: fund.fund,
+        reference: fund.folio,
+        accountId,
+        sourceOptions: options,
+        details: { type: "MF_BUY", ...fund, holdingId: holding?.id ?? null },
+      },
+    });
+    try {
+      await pushAlert(row.id);
+    } catch (e) {
+      console.warn("[bank-alerts] telegram send failed", e);
+    }
+    first ??= { messageId: msg.messageId, status: row.status, alertId: row.id, note: duplicate ?? undefined };
+  }
+  return first!;
+}
+
+/** A Coin allotment in Telegram: what was bought, where it goes, what paid. */
+async function renderFundAlert(a: AlertWithView, fund: FundDetails): Promise<{ html: string; keyboard: tg.Keyboard }> {
+  const lines = [
+    `📈 <b>Mutual fund ${inr(fund.total)}</b>`,
+    esc(fund.fund),
+    `${fund.units} units @ ${inr(fund.nav)}${fund.stampDuty ? ` · stamp duty ${inr(fund.stampDuty)}` : ""}`,
+    `${fund.folio ? `Folio ${esc(fund.folio)} · ` : ""}${dayLabel(a.occurredOn ?? a.receivedAt)} · Coin`,
+  ];
+  const holding = fund.holdingId
+    ? await prisma.investment.findUnique({ where: { id: fund.holdingId }, select: { name: true } })
+    : null;
+  const keyboard: tg.Keyboard = [];
+  const base = tg.miniAppBaseUrl();
+  const paidFrom = a.account?.name;
+  if (a.status === BankAlertStatus.PENDING) {
+    lines.push(holding ? `Into <b>${esc(holding.name)}</b>` : "Into <i>a new holding</i>");
+    lines.push(paidFrom ? `Paid from <b>${esc(paidFrom)}</b>` : "<i>Which account paid for it?</i>");
+    if (base) keyboard.push([{ text: "📝 Fill in", web_app: { url: `${base}/tg/alert?id=${a.id}` } }]);
+    lines.push(
+      "",
+      base
+        ? `Tap <b>📝 Fill in</b> to check and save${paidFrom ? "" : " — or pick the account below first"}.`
+        : "Record it from the Bank alerts page in the app.",
+    );
+    if (!paidFrom) {
+      const opts = await labelSourceOptions(a.sourceOptions);
+      for (let i = 0; i < opts.length; i += 2) {
+        keyboard.push(
+          opts.slice(i, i + 2).map((o, j) => ({ text: o.label.slice(0, 56), callback_data: `src:${a.id}:${i + j}` })),
+        );
+      }
+    }
+    keyboard.push([{ text: "⏭ Skip", callback_data: `sk:${a.id}` }]);
+  } else if (a.status === BankAlertStatus.RECORDED) {
+    lines.push("", a.transaction ? `✅ <b>Recorded</b> · “${esc(a.transaction.description)}”` : "✅ Recorded");
+  } else if (a.status === BankAlertStatus.ALREADY_RECORDED) {
+    lines.push("", "☑️ <b>Already recorded</b>");
+  } else if (a.status === BankAlertStatus.SKIPPED) {
+    lines.push("", "⏭ Skipped");
+  } else if (a.status === BankAlertStatus.DUPLICATE) {
+    lines.push("", `🔁 ${esc(a.note ?? "Looks already recorded")}`);
+    keyboard.push([
+      { text: "📝 Record anyway", callback_data: `rec:${a.id}` },
+      { text: "👍 Yes, it's recorded", callback_data: `ok:${a.id}` },
+    ]);
+  }
+  return { html: lines.join("\n"), keyboard };
+}
+
+/** The form's investment section for a Coin allotment. */
+async function fundFormView(
+  conn: Conn,
+  actor: Actor,
+  a: { id: string; receivedAt: Date; occurredOn: Date | null },
+  fund: FundDetails,
+) {
+  const holdings = await fundHoldings(actor);
+  const suggested =
+    fund.holdingId && holdings.some((h) => h.id === fund.holdingId) ? fund.holdingId : (pickHolding(fund, holdings)?.id ?? null);
+  const reminder = suggested ? await sipReminderFor(actor.workspaceId, suggested, a.occurredOn ?? a.receivedAt) : null;
+  return {
+    fund: fund.fund,
+    folio: fund.folio,
+    nav: fund.nav,
+    units: fund.units,
+    invested: fund.invested,
+    stampDuty: fund.stampDuty,
+    total: fund.total,
+    holdings: holdings.map((h) => ({
+      id: h.id,
+      name: h.name,
+      units: h.units,
+      wallet: h.walletId ? { id: h.walletId, name: h.walletName ?? "Brokerage wallet" } : null,
+    })),
+    suggestedHolding: suggested,
+    /** The SIP due this instalment clears, for the suggested holding. */
+    reminderDue: reminder ? reminder.dueDate.toISOString().slice(0, 10) : null,
+    bankPair: await fundBankPair(conn, a, fund),
+  };
+}
+
+/**
+ * Record a Coin allotment: a BUY into the holding (a new one when the user
+ * says so, valued by its AMFI scheme), paid from the holding's brokerage
+ * wallet or else the account picked, which must hold the money. It clears
+ * the SIP reminder it pays, and the bank debit for the same money closes
+ * with it so the purchase isn't counted twice.
+ */
+async function recordFundBuy(
+  conn: Conn,
+  prep: Prepared,
+  body: RecordBody,
+  date: Date | undefined,
+): Promise<{ status: string; message: string }> {
+  const { actor, alert } = prep;
+  const fund = fundDetails(alert.details)!;
+  if (!checkRoutePermission(actor.session, "investments", "write").allowed) {
+    throw new FormError("You don't have access to record investments in this workspace.", 403);
+  }
+  const units = body.units ?? fund.units;
+  const nav = body.price ?? fund.nav;
+  const amount = prep.amount;
+  if (!(units > 0) || !(nav > 0)) throw new FormError("Enter the units and the NAV.");
+  const day = date ?? alertDate(alert);
+
+  let holding: { id: string; name: string; brokerageAccountId: string | null; metadata: Prisma.JsonValue } | null = null;
+  if (body.investmentId && body.investmentId !== "new") {
+    const inv = await prisma.investment.findUnique({
+      where: { id: body.investmentId },
+      select: {
+        id: true,
+        name: true,
+        workspaceId: true,
+        kind: true,
+        currency: true,
+        active: true,
+        brokerageAccountId: true,
+        metadata: true,
+        ownerUserId: true,
+        sharedWithUserIds: true,
+      },
+    });
+    if (
+      !inv ||
+      inv.workspaceId !== actor.workspaceId ||
+      !inv.active ||
+      (inv.kind !== "MUTUAL_FUND" && inv.kind !== "SIP") ||
+      (inv.currency != null && inv.currency !== "INR") ||
+      !canAccessRecord(actor.session, inv)
+    ) {
+      throw new FormError("Pick the fund this went into.");
+    }
+    holding = inv;
+  } else if (body.investmentId !== "new") {
+    throw new FormError("Pick the fund this went into, or add it as a new holding.");
+  }
+
+  const accountId = prep.accountId;
+  if (!accountId) throw new FormError("Pick the account it was paid from.");
+  try {
+    if (holding?.brokerageAccountId) {
+      // A fund held in a brokerage is bought from that brokerage's wallet,
+      // and the wallet has to hold the money — the app's own rule.
+      if (accountId !== holding.brokerageAccountId) {
+        throw new FormError(`${holding.name} is held in a brokerage — it's bought from that brokerage's wallet.`);
+      }
+      const wallet = await prisma.account.findUniqueOrThrow({ where: { id: accountId } });
+      await assertWalletCanPay(wallet, { amountInr: amount, fxAmount: null });
+    } else {
+      const acct = await prisma.account.findUnique({ where: { id: accountId }, select: { kind: true } });
+      if (acct?.kind === "BROKERAGE") {
+        throw new FormError("A brokerage wallet pays only for the holdings linked to it — pick the bank account, or link the fund to the wallet first.");
+      }
+      const short = await shortfall(accountId, amount);
+      if (short) throw new FormError(short);
+    }
+  } catch (e) {
+    if (e instanceof BrokerageError) throw new FormError(e.message);
+    throw e;
+  }
+
+  // The bank's own alert for this money, closed alongside.
+  let pairId: string | null = null;
+  if (body.closePairId) {
+    const p = await prisma.bankAlert.findUnique({
+      where: { id: body.closePairId },
+      select: { id: true, connectionId: true, status: true, direction: true, amount: true, instrument: true },
+    });
+    const fits =
+      !!p &&
+      p.connectionId === conn.id &&
+      (p.status === BankAlertStatus.PENDING || p.status === BankAlertStatus.DUPLICATE) &&
+      p.direction === "DEBIT" &&
+      p.instrument !== "MF" &&
+      [fund.total, fund.invested, amount].includes(Number(p.amount));
+    if (!fits) throw new FormError("The bank alert isn't this purchase any more — untick it.", 409);
+    pairId = p!.id;
+  }
+
+  const reminder = holding ? await sipReminderFor(actor.workspaceId, holding.id, day) : null;
+  const categoryId = await fundCategoryId(actor);
+  const scheme = holding ? null : await amfiSchemeFor(fund.fund);
+  const name = holding?.name ?? scheme?.name ?? titleCaseFund(fund.fund);
+  const now = new Date();
+  try {
+    await prisma.$transaction(
+      async (tx) => {
+        const claimed = await tx.bankAlert.updateMany({
+          where: { id: alert.id, status: BankAlertStatus.PENDING },
+          data: { status: BankAlertStatus.RECORDED, resolvedAt: now, note: null },
+        });
+        if (claimed.count !== 1) throw new ReplyError("This alert has already been handled.");
+        let investmentId = holding?.id ?? null;
+        if (!investmentId) {
+          const created = await tx.investment.create({
+            data: {
+              workspaceId: actor.workspaceId,
+              ownerUserId: actor.userId,
+              kind: "MUTUAL_FUND",
+              name,
+              amount: 0,
+              quantity: 0,
+              startedAt: day,
+              metadata: {
+                ...(scheme ? { amfiSchemeCode: scheme.code } : {}),
+                ...(fund.folio ? { folio: fund.folio } : {}),
+              },
+            },
+            select: { id: true },
+          });
+          investmentId = created.id;
+        } else if (fund.folio && !metaString(holding!.metadata, "folio")) {
+          // Remembered so the next allotment for this folio finds it at once.
+          await tx.investment.update({
+            where: { id: investmentId },
+            data: { metadata: { ...jsonObject(holding!.metadata), folio: fund.folio } },
+          });
+        }
+        const { transactionId } = await recordInvestmentBuy(tx, {
+          workspaceId: actor.workspaceId,
+          userId: actor.userId,
+          investmentId,
+          amount,
+          units,
+          price: nav,
+          date: day,
+          accountId,
+          description: body.description.trim() || `${reminder ? "SIP buy" : "Buy"} · ${name}`,
+          categoryId,
+          reminderId: reminder?.id ?? null,
+        });
+        await tx.bankAlert.update({
+          where: { id: alert.id },
+          data: { transactionId, details: { ...fund, holdingId: investmentId } },
+        });
+        if (pairId) {
+          const c = await tx.bankAlert.updateMany({
+            where: { id: pairId, status: { in: [BankAlertStatus.PENDING, BankAlertStatus.DUPLICATE] } },
+            data: { status: BankAlertStatus.ALREADY_RECORDED, resolvedAt: now, note: `Recorded with the ${name} purchase` },
+          });
+          if (c.count !== 1) throw new ReplyError("The bank alert was handled meanwhile.");
+        }
+      },
+      { timeout: 15_000, maxWait: 10_000 },
+    );
+  } catch (e) {
+    if (e instanceof ReplyError) throw new FormError(e.plain ?? e.message, 409);
+    throw e;
+  }
+
+  for (const id of [alert.id, pairId]) {
+    if (id) await pushAlert(id).catch((e) => console.warn("[bank-alerts] refresh failed", e));
+  }
+  const message = `Bought ${units} units of ${name} @ ${inr(nav)}${reminder ? " · SIP instalment cleared" : ""}${pairId ? " · bank alert closed" : ""}`;
+  if (conn.telegramChatId) {
+    await tg
+      .sendMessage(conn.telegramChatId, `✅ ${esc(message)} · ${inr(amount)}`, { replyTo: alert.telegramMessageId ?? undefined })
       .catch((e) => console.warn("[bank-alerts] confirmation failed", e));
   }
   return { status: "RECORDED", message };

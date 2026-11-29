@@ -37,7 +37,7 @@ import {
 } from "@/lib/funding-sources";
 import { cn, formatINR } from "@/lib/utils";
 
-type Kind = "expense" | "transfer" | "card" | "contact";
+type Kind = "expense" | "transfer" | "card" | "contact" | "invest";
 type Purpose = "owed" | "settle" | "none";
 type LeftoverKind = "OBLIGATION" | "GIFT" | "ADVANCE";
 
@@ -65,6 +65,20 @@ export type AlertFormView = {
     canCardPay: boolean;
     suggestedContact: string | null;
     pair: { id: string; amount: number; label: string; accountKey: string | null } | null;
+    /** A Coin mutual fund allotment. */
+    invest: {
+      fund: string;
+      folio: string | null;
+      nav: number;
+      units: number;
+      invested: number;
+      stampDuty: number;
+      total: number;
+      holdings: Array<{ id: string; name: string; units: number; wallet: { id: string; name: string } | null }>;
+      suggestedHolding: string | null;
+      reminderDue: string | null;
+      bankPair: { id: string; label: string; accountKey: string | null } | null;
+    } | null;
   };
   prefill: { categoryId: string | null; description: string; note: string | null };
   funding: { accounts: FundingAccount[]; cards: FundingCard[]; order: FundingSourceKind[] };
@@ -76,6 +90,8 @@ const ALL_SOURCE_KINDS: FundingSourceKind[] = ["BANK", "WALLET", "CASH", "DEBIT"
 /** A card bill is paid from a bank account, wallet or cash — never another card. */
 const CARD_BILL_SOURCE_KINDS: FundingSourceKind[] = ["BANK", "WALLET", "CASH", "DEBIT"];
 const TARGET_KINDS: FundingSourceKind[] = ["BANK", "WALLET", "CASH"];
+/** A fund not held in a brokerage is paid from a bank account, wallet or cash. */
+const INVEST_SOURCE_KINDS: FundingSourceKind[] = ["BANK", "WALLET", "CASH"];
 
 function money(n: number) {
   return `₹${n.toLocaleString("en-IN", { minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2 })}`;
@@ -145,6 +161,10 @@ export function AlertRecordForm({
   const [contactId, setContactId] = useState("");
   const [purpose, setPurpose] = useState<Purpose | "">("");
   const [leftoverKind, setLeftoverKind] = useState<LeftoverKind | "">("");
+  const [holdingId, setHoldingId] = useState("");
+  const [units, setUnits] = useState("");
+  const [nav, setNav] = useState("");
+  const [closeBank, setCloseBank] = useState(true);
   const [categoryId, setCategoryId] = useState("");
   const [description, setDescription] = useState("");
   const [splits, setSplits] = useState<SplitDraft[]>([]);
@@ -186,6 +206,17 @@ export function AlertRecordForm({
       setPurpose(v.record.suggestedContact ? purposeFor(v, v.record.suggestedContact) : "");
       setCategoryId(v.prefill.categoryId ?? "");
       setDescription(v.record.defaultKind === "expense" ? v.prefill.description : "");
+      const inv = v.record.invest;
+      if (inv) {
+        setHoldingId(inv.suggestedHolding ?? "new");
+        setUnits(String(inv.units));
+        setNav(String(inv.nav));
+        // A fund held in a brokerage is bought from its wallet; otherwise the
+        // bank debit for the same money says which account paid.
+        const held = inv.holdings.find((h) => h.id === inv.suggestedHolding);
+        if (held?.wallet) setSource(`account:${held.wallet.id}`);
+        else if (!v.alert.source && inv.bankPair?.accountKey) setSource(inv.bankPair.accountKey);
+      }
     },
     [request, purposeFor],
   );
@@ -209,7 +240,7 @@ export function AlertRecordForm({
             accounts: funding.accounts,
             cards: funding.cards,
             order: funding.order,
-            kinds: kind === "card" ? CARD_BILL_SOURCE_KINDS : ALL_SOURCE_KINDS,
+            kinds: kind === "card" ? CARD_BILL_SOURCE_KINDS : kind === "invest" ? INVEST_SOURCE_KINDS : ALL_SOURCE_KINDS,
             amount: amtNum,
             direction: isIncome ? "in" : "out",
           })
@@ -272,6 +303,20 @@ export function AlertRecordForm({
   const owedThisWay = contact ? (isIncome ? contact.owesMe : contact.iOwe) : 0;
   const settleLeftover = kind === "contact" && purpose === "settle" ? round2(amtNum - owedThisWay) : 0;
   const needsLeftover = settleLeftover > 0.005 && owedThisWay > 0.005;
+  const inv = view.record.invest;
+  const held = inv?.holdings.find((h) => h.id === holdingId) ?? null;
+  // A fund held in a brokerage is bought from that wallet and nowhere else.
+  const walletLocked = kind === "invest" && !!held?.wallet;
+  const holdingOptions: NativeSelectOption[] = inv
+    ? [
+        ...inv.holdings.map((h) => ({
+          value: h.id,
+          label: h.name,
+          hint: `${h.units.toLocaleString("en-IN", { maximumFractionDigits: 3 })} units${h.wallet ? ` · ${h.wallet.name}` : ""}`,
+        })),
+        { value: "new", label: "＋ New holding", hint: "added with this purchase" },
+      ]
+    : [];
 
   // The side money leaves from, and whether it holds enough.
   const payer =
@@ -283,17 +328,23 @@ export function AlertRecordForm({
         : `${payer.label} has ${money(payer.available)} — ${money(round2(amtNum - payer.available))} short. Record the money that came into it first, or pick another account.`
       : null;
 
-  const kinds: Array<{ key: Kind; label: string; hint: string }> = [
-    { key: "expense", label: isIncome ? "Income" : "Expense", hint: isIncome ? "Money you earned or got back" : "Spending, with a category" },
-    {
-      key: transferWith,
-      label: isIncome ? "Transfer in" : "Transfer",
-      hint: isIncome ? "From your account or a contact" : "To your account or a contact",
-    },
-    ...(view.record.canCardPay && view.record.cards.length
-      ? [{ key: "card" as Kind, label: "Card bill payment", hint: "Pays a credit card's statement" }]
-      : []),
-  ];
+  const kinds: Array<{ key: Kind; label: string; hint: string }> = inv
+    ? [{ key: "invest", label: "Mutual fund buy", hint: "Units into a holding" }]
+    : [
+        {
+          key: "expense",
+          label: isIncome ? "Income" : "Expense",
+          hint: isIncome ? "Money you earned or got back" : "Spending, with a category",
+        },
+        {
+          key: transferWith,
+          label: isIncome ? "Transfer in" : "Transfer",
+          hint: isIncome ? "From your account or a contact" : "To your account or a contact",
+        },
+        ...(view.record.canCardPay && view.record.cards.length
+          ? [{ key: "card" as Kind, label: "Card bill payment", hint: "Pays a credit card's statement" }]
+          : []),
+      ];
 
   async function submit(action: "record" | "skip") {
     if (!view) return;
@@ -311,6 +362,10 @@ export function AlertRecordForm({
         if (!contactId) return setError(isIncome ? "Pick who sent it." : "Pick who you sent it to.");
         if (!purpose) return setError("Say what this money is.");
         if (needsLeftover && !leftoverKind) return setError(`Say what the extra ${money(settleLeftover)} is.`);
+      }
+      if (kind === "invest") {
+        if (!holdingId) return setError("Pick the fund this went into.");
+        if (!(Number(units) > 0) || !(Number(nav) > 0)) return setError("Enter the units and the NAV.");
       }
       if (short) return setError(short);
     }
@@ -339,6 +394,14 @@ export function AlertRecordForm({
               ...(kind === "card" ? { cardId } : {}),
               ...(kind === "contact"
                 ? { contactId, purpose, ...(needsLeftover && leftoverKind ? { leftover: leftoverKind } : {}) }
+                : {}),
+              ...(kind === "invest"
+                ? {
+                    investmentId: holdingId,
+                    units: Number(units),
+                    price: Number(nav),
+                    ...(inv?.bankPair && closeBank ? { closePairId: inv.bankPair.id } : {}),
+                  }
                 : {}),
             },
       );
@@ -376,7 +439,7 @@ export function AlertRecordForm({
 
   if (done || (a.status !== "PENDING" && a.status !== "DUPLICATE")) {
     return (
-      <div className="mx-auto max-w-md space-y-6 p-4">
+      <div className="mx-auto w-full max-w-md space-y-6 p-4">
         {head}
         <p className="text-base font-medium">
           {done
@@ -448,8 +511,10 @@ export function AlertRecordForm({
     );
 
   return (
-    <div className="mx-auto max-w-md space-y-4 p-4 pb-8">
-      {showTitle && <h1 className="text-lg font-semibold">{isIncome ? "Record income" : "Record expense"}</h1>}
+    <div className="mx-auto w-full max-w-md space-y-4 p-4 pb-8">
+      {showTitle && (
+        <h1 className="text-lg font-semibold">{inv ? "Record a purchase" : isIncome ? "Record income" : "Record expense"}</h1>
+      )}
       {head}
 
       {a.status === "DUPLICATE" && (
@@ -512,6 +577,52 @@ export function AlertRecordForm({
         )}
       </fieldset>
 
+      {kind === "invest" && inv && (
+        <div className="space-y-3 rounded-xl border bg-muted/30 p-3">
+          <div className="text-[11px] text-muted-foreground">
+            Coin allotment{inv.folio ? ` · folio ${inv.folio}` : ""} · {money(inv.invested)} into units
+            {inv.stampDuty ? ` + ${money(inv.stampDuty)} stamp duty` : ""}
+          </div>
+          <label className="block">
+            <span className="text-xs font-medium">Holding</span>
+            <div className="mt-1">
+              <NativeSelect
+                value={holdingId}
+                onChange={(id) => {
+                  setHoldingId(id);
+                  const next = inv.holdings.find((h) => h.id === id);
+                  if (next?.wallet) setSource(`account:${next.wallet.id}`);
+                  else if (held?.wallet) setSource(inv.bankPair?.accountKey ?? a.source ?? "");
+                }}
+                options={holdingOptions}
+                placeholder="Pick the fund"
+                searchable
+                searchPlaceholder="Search holdings…"
+              />
+            </div>
+            {holdingId === "new" ? (
+              <span className="mt-1 block text-[11px] text-muted-foreground">
+                Added as a new mutual fund holding, valued from AMFI&apos;s NAV.
+              </span>
+            ) : holdingId && holdingId === inv.suggestedHolding && inv.reminderDue ? (
+              <span className="mt-1 block text-[11px] text-muted-foreground">
+                Clears the SIP instalment due {dayLabel(inv.reminderDue)}.
+              </span>
+            ) : null}
+          </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="text-xs font-medium">Units</span>
+              <Input inputMode="decimal" value={units} onChange={(e) => setUnits(e.target.value)} />
+            </label>
+            <label className="block">
+              <span className="text-xs font-medium">NAV (₹)</span>
+              <Input inputMode="decimal" value={nav} onChange={(e) => setNav(e.target.value)} />
+            </label>
+          </div>
+        </div>
+      )}
+
       <div className="grid grid-cols-2 gap-3">
         <label className="block">
           <span className="text-xs font-medium">Amount (₹)</span>
@@ -528,16 +639,25 @@ export function AlertRecordForm({
           {isTransfer ? (isIncome ? "Received into" : "Sent from") : isIncome ? "To account" : "Pay from"}
         </span>
         <div className="mt-1">
-          <NativeSelect
-            value={source}
-            onChange={setSource}
-            options={sourceGroups}
-            placeholder="Pick an account or card"
-            searchable
-            searchPlaceholder="Search accounts & cards…"
-          />
+          {walletLocked ? (
+            <div className="rounded-md border bg-muted/40 px-3 py-2 text-sm">
+              {held!.wallet!.name}
+              {own?.available != null && <span className="float-right text-muted-foreground">{formatINR(own.available)}</span>}
+            </div>
+          ) : (
+            <NativeSelect
+              value={source}
+              onChange={setSource}
+              options={sourceGroups}
+              placeholder={kind === "invest" ? "Pick the account it was paid from" : "Pick an account or card"}
+              searchable
+              searchPlaceholder="Search accounts & cards…"
+            />
+          )}
         </div>
-        {a.sourceNote && !source ? (
+        {walletLocked ? (
+          <span className="mt-1 block text-[11px] text-muted-foreground">The fund is held there, so it&apos;s bought from that wallet.</span>
+        ) : a.sourceNote && !source ? (
           <span className="mt-1 block text-[11px] text-amber-600 dark:text-amber-400">{a.sourceNote}</span>
         ) : !a.source ? (
           <span className="mt-1 block text-[11px] text-muted-foreground">
@@ -546,6 +666,20 @@ export function AlertRecordForm({
         ) : null}
         {short && payer === own && <span className="mt-1 block text-[11px] text-destructive">{short}</span>}
       </label>
+
+      {kind === "invest" && inv?.bankPair && (
+        <label className="flex items-start gap-2 rounded-xl border border-sky-500/40 bg-sky-500/10 p-3 text-sm">
+          <input
+            type="checkbox"
+            className="mt-0.5 h-4 w-4 accent-[var(--primary)]"
+            checked={closeBank}
+            onChange={(e) => setCloseBank(e.target.checked)}
+          />
+          <span>
+            <b>It&apos;s the same money as the bank alert</b> {inv.bankPair.label} — close that one too, so it isn&apos;t counted twice.
+          </span>
+        </label>
+      )}
 
       {kind === "transfer" && (
         <div className="space-y-3">
@@ -700,13 +834,15 @@ export function AlertRecordForm({
           onChange={(e) => setDescription(e.target.value)}
           maxLength={200}
           placeholder={
-            kind === "contact"
-              ? "e.g. Rent share, hand loan"
-              : kind !== "expense"
-                ? "e.g. Moved to savings"
-                : isIncome
-                  ? "What's it for?"
-                  : "What did you spend on?"
+            kind === "invest"
+              ? "Optional — e.g. November SIP"
+              : kind === "contact"
+                ? "e.g. Rent share, hand loan"
+                : kind !== "expense"
+                  ? "e.g. Moved to savings"
+                  : isIncome
+                    ? "What's it for?"
+                    : "What did you spend on?"
           }
         />
       </label>
@@ -758,6 +894,8 @@ export function AlertRecordForm({
                 : "Save transfer"
               : kind === "card"
                 ? "Save card payment"
+                : kind === "invest"
+                  ? "Save purchase"
                 : kind === "contact"
                   ? purpose === "settle"
                     ? "Save repayment"
