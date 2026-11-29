@@ -50,6 +50,16 @@ export const DEFAULT_SENDER_DOMAINS = [
   "canarabank.com",
   "rbl.bank.in",
   "cityunionbank.in",
+  // Investments: Zerodha (Coin, Kite), the depositories, exchanges and fund
+  // registrars. The server records Coin allotments and sets the rest aside.
+  "zerodha.net",
+  "zerodha.com",
+  "cdslindia.co.in",
+  "cdslstatement.com",
+  "nse.co.in",
+  "bseindia.in",
+  "camsonline.com",
+  "kfintech.com",
 ];
 
 function log(...args) {

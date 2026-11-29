@@ -48,12 +48,21 @@ as "Already recorded?" with a **Record anyway** button.
 
 ## What it reads
 
-`fetch-mail.js` reads the configured mailboxes (default `iCloud/Transaction`
-and `iCloud/INBOX`) and keeps only senders from these domains: hdfcbank.bank.in,
-hdfcbank.net, icici.bank.in, idfcfirstbank.com, canarabank.com, rbl.bank.in,
-cityunionbank.in. Nothing else leaves the Mac. Mail is only read, never changed.
+`fetch-mail.js` reads the configured mailboxes (default `iCloud/Transaction`,
+`iCloud/INBOX`, `iCloud/Demat` and `iCloud/Mutual Fund`) and keeps only senders
+from these domains: hdfcbank.bank.in, hdfcbank.net, icici.bank.in,
+idfcfirstbank.com, canarabank.com, rbl.bank.in, cityunionbank.in — and for
+investments zerodha.net, zerodha.com, cdslindia.co.in, cdslstatement.com,
+nse.co.in, bseindia.in, camsonline.com, kfintech.com. Nothing else leaves the
+Mac. Mail is only read, never changed.
 
-Parsed formats are in `src/lib/bank-alerts/parse.ts`; run
+A Coin "Allotment report" becomes a mutual fund purchase to confirm (units, NAV,
+stamp duty, folio — one alert per fund); the other investment emails are kept
+as "ignored" with the reason (a deposit the bank alert already shows, a CDSL or
+exchange confirmation, a statement).
+
+Parsed formats are in `src/lib/bank-alerts/parse.ts` and
+`src/lib/bank-alerts/parse-invest.ts`; run
 `npx tsx scripts/test-bank-alerts.ts` after changing them. A bank email that
 mentions money but matches no rule is kept as "Couldn't read" and announced in
 Telegram, so a new format is noticed rather than lost.

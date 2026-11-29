@@ -7,7 +7,8 @@
 # Options:
 #   --url URL           Kalanjiyam base URL (required on first install)
 #   --token TOKEN       ingest token from Settings → Bank alerts (stored in the Keychain)
-#   --mailbox ACCT/BOX  Mail mailbox to watch; repeatable (default iCloud/Transaction and iCloud/INBOX)
+#   --mailbox ACCT/BOX  Mail mailbox to watch; repeatable (default iCloud/Transaction, iCloud/INBOX,
+#                       iCloud/Demat and iCloud/Mutual Fund)
 #   --interval SECONDS  how often to check (default 120)
 #   --backfill 6h       on install, also post alerts from this far back (default: none)
 set -euo pipefail
@@ -51,7 +52,7 @@ mkdir -p "$SUPPORT" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 
 if [[ -n "$URL" || ! -f "$SUPPORT/config.json" ]]; then
   [[ -n "$URL" ]] || { echo "--url is required on first install" >&2; exit 64; }
-  (( ${#MAILBOXES} )) || MAILBOXES=("iCloud/Transaction" "iCloud/INBOX")
+  (( ${#MAILBOXES} )) || MAILBOXES=("iCloud/Transaction" "iCloud/INBOX" "iCloud/Demat" "iCloud/Mutual Fund")
   URL="$URL" MAILBOXES="${(F)MAILBOXES}" "$NODE" -e '
     const boxes = process.env.MAILBOXES.split("\n").filter(Boolean).map((s) => {
       const i = s.indexOf("/");

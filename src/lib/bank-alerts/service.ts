@@ -2331,7 +2331,9 @@ async function fundBankPair(
       direction: "DEBIT",
       instrument: { not: "MF" },
       amount: { in: [fund.total, fund.invested] },
-      receivedAt: { gte: new Date(day - 3 * DAY_MS), lte: new Date(day + 5 * DAY_MS) },
+      // The money leaves first: a purchase allots a day or two after the
+      // order, a new fund offer only when the offer closes.
+      receivedAt: { gte: new Date(day - 10 * DAY_MS), lte: new Date(day + 3 * DAY_MS) },
     },
     select: { id: true, amount: true, counterparty: true, receivedAt: true, accountId: true, bank: true, instrument: true, last4: true, sender: true },
     orderBy: { receivedAt: "asc" },
