@@ -60,10 +60,16 @@ A Coin "Allotment report" becomes a mutual fund purchase to confirm (units, NAV,
 stamp duty, folio — one alert per fund); the other investment emails are kept
 as "ignored" with the reason (a deposit the bank alert already shows, a CDSL or
 exchange confirmation, a statement). A fund with no holding yet is added as a
-new one from the form — named from AMFI, held in a brokerage wallet or not, as
-a monthly SIP or not. When the wallet pays, the bank debit for the same money
-is recorded as the top-up into the wallet; when the bank pays, it closes as
-already recorded.
+new one from the form — picked from AMFI's fund list, held in a brokerage
+wallet or not, as a monthly SIP or not. When the wallet pays, the bank debit
+for the same money is recorded as the top-up into the wallet; when the bank
+pays, it closes as already recorded.
+
+Any other debit can be recorded as an **Investment** — a stock (searched like
+the transaction page's stock picker, NSE/BSE), a fund or a SIP, into a holding
+or a new one. For a holding kept in a brokerage wallet (a UPI top-up to
+Zerodha, say), the debit is recorded as the top-up into the wallet and the buy
+comes out of the wallet for what it cost; the rest stays there.
 
 In the form, a vehicle expense (any category under Vehicle — Toll, Fuel, …)
 picks its vehicle as the transaction dialog does; Fuel also takes the litres
