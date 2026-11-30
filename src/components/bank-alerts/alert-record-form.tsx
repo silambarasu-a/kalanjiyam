@@ -11,7 +11,9 @@
  *
  * The account pickers are the app's own (buildFundingSourceGroups): each row
  * shows its balance or available limit, and money can't go out of a row
- * that doesn't hold it — the server refuses it too.
+ * that doesn't hold it — the server refuses it too. A vehicle expense picks
+ * its vehicle (and a fuel fill its quantity and odometer) as the transaction
+ * dialog does.
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { CategoryCombobox, type CategoryRow } from "@/components/categories/category-combobox";
@@ -35,6 +37,7 @@ import {
   type FundingCard,
   type FundingSourceKind,
 } from "@/lib/funding-sources";
+import { inVehicleCategoryTree } from "@/lib/vehicle-category";
 import { cn, formatINR } from "@/lib/utils";
 
 type Kind = "expense" | "transfer" | "card" | "contact" | "invest";
@@ -77,13 +80,23 @@ export type AlertFormView = {
       holdings: Array<{ id: string; name: string; units: number; wallet: { id: string; name: string } | null }>;
       suggestedHolding: string | null;
       reminderDue: string | null;
-      bankPair: { id: string; label: string; accountKey: string | null } | null;
+      /** A new holding's name unless renamed: AMFI's name for the scheme. */
+      newName: string;
+      bankPair: { id: string; amount: number; label: string; accountKey: string | null } | null;
     } | null;
   };
   prefill: { categoryId: string | null; description: string; note: string | null };
   funding: { accounts: FundingAccount[]; cards: FundingCard[]; order: FundingSourceKind[] };
   categories: CategoryRow[];
   contacts: Array<{ id: string; name: string; favorite: boolean; owesMe: number; iOwe: number }>;
+  vehicles: Array<{
+    id: string;
+    name: string;
+    kind: string;
+    registrationNo: string | null;
+    fuelType: string | null;
+    active: boolean;
+  }>;
 };
 
 const ALL_SOURCE_KINDS: FundingSourceKind[] = ["BANK", "WALLET", "CASH", "DEBIT", "CREDIT"];
@@ -98,6 +111,30 @@ function money(n: number) {
 }
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/** The same day next month, held to the month's last day (31 Jan → 28 Feb). */
+function monthOn(ymd: string) {
+  const [y, m, d] = ymd.split("-").map(Number);
+  const last = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(y, m, Math.min(d, last))).toISOString().slice(0, 10);
+}
+
+/** What a vehicle is filled in, as the transaction dialog labels it. */
+function fuelUnitOf(fuelType: string | null): { unit: string; label: string } | null {
+  if (!fuelType) return null;
+  if (fuelType === "ELECTRIC") return { unit: "kWh", label: "Units (kWh)" };
+  if (fuelType === "CNG") return { unit: "kg", label: "Kg" };
+  return { unit: "L", label: "Litres" };
+}
+
+/** The brokerage wallet most of these holdings are kept in — where a new one likely goes. */
+function usualWallet(holdings: Array<{ wallet: { id: string } | null }>): string | null {
+  const n = new Map<string, number>();
+  for (const h of holdings) if (h.wallet) n.set(h.wallet.id, (n.get(h.wallet.id) ?? 0) + 1);
+  let best: string | null = null;
+  for (const [id, c] of n) if (best == null || c > n.get(best)!) best = id;
+  return best;
+}
 
 function dayLabel(ymd: string) {
   return new Date(`${ymd}T00:00:00Z`).toLocaleDateString("en-IN", {
@@ -165,6 +202,14 @@ export function AlertRecordForm({
   const [units, setUnits] = useState("");
   const [nav, setNav] = useState("");
   const [closeBank, setCloseBank] = useState(true);
+  const [newName, setNewName] = useState("");
+  /** The new holding's wallet id, or "none"; null until changed — then the usual wallet. */
+  const [newWallet, setNewWallet] = useState<string | null>(null);
+  const [newSip, setNewSip] = useState(false);
+  /** The vehicle picked, or "none"; null until changed — then the only vehicle, if there's one. */
+  const [vehicleId, setVehicleId] = useState<string | null>(null);
+  const [fuelQuantity, setFuelQuantity] = useState("");
+  const [fuelOdometer, setFuelOdometer] = useState("");
   const [categoryId, setCategoryId] = useState("");
   const [description, setDescription] = useState("");
   const [splits, setSplits] = useState<SplitDraft[]>([]);
@@ -211,11 +256,11 @@ export function AlertRecordForm({
         setHoldingId(inv.suggestedHolding ?? "new");
         setUnits(String(inv.units));
         setNav(String(inv.nav));
-        // A fund held in a brokerage is bought from its wallet; otherwise the
-        // bank debit for the same money says which account paid.
-        const held = inv.holdings.find((h) => h.id === inv.suggestedHolding);
-        if (held?.wallet) setSource(`account:${held.wallet.id}`);
-        else if (!v.alert.source && inv.bankPair?.accountKey) setSource(inv.bankPair.accountKey);
+        setNewName(inv.newName);
+        // A fund held in a brokerage is bought from its wallet (fixed below);
+        // otherwise the bank debit for the same money says which account paid.
+        const wallets = new Set(v.funding.accounts.filter((x) => x.kind === "BROKERAGE").map((x) => `account:${x.id}`));
+        setSource(v.alert.source && !wallets.has(v.alert.source) ? v.alert.source : (inv.bankPair?.accountKey ?? ""));
       }
     },
     [request, purposeFor],
@@ -295,7 +340,18 @@ export function AlertRecordForm({
   if (!view || !funding) return <p className="p-6 text-center text-sm text-muted-foreground">Loading…</p>;
 
   const a = view.alert;
-  const own = fundsOf(source, funding);
+  const inv = view.record.invest;
+  const held = inv?.holdings.find((h) => h.id === holdingId) ?? null;
+  const wallets = funding.accounts.filter((x) => x.kind === "BROKERAGE");
+  const newWalletId = newWallet ?? (inv ? (usualWallet(inv.holdings) ?? "none") : "none");
+  // A fund held in a brokerage — or a new one put in one — is bought from
+  // that wallet and nowhere else.
+  const lockedWallet =
+    kind === "invest"
+      ? (held?.wallet?.id ?? (holdingId === "new" && newWalletId !== "none" ? newWalletId : null))
+      : null;
+  const payKey = lockedWallet ? `account:${lockedWallet}` : source;
+  const own = fundsOf(payKey, funding);
   const pair = view.record.pair;
   const pairFits = !!pair && kind === "transfer" && !!pair.accountKey && pair.accountKey === other;
   const isTransfer = kind === "transfer" || kind === "contact";
@@ -303,10 +359,12 @@ export function AlertRecordForm({
   const owedThisWay = contact ? (isIncome ? contact.owesMe : contact.iOwe) : 0;
   const settleLeftover = kind === "contact" && purpose === "settle" ? round2(amtNum - owedThisWay) : 0;
   const needsLeftover = settleLeftover > 0.005 && owedThisWay > 0.005;
-  const inv = view.record.invest;
-  const held = inv?.holdings.find((h) => h.id === holdingId) ?? null;
-  // A fund held in a brokerage is bought from that wallet and nowhere else.
-  const walletLocked = kind === "invest" && !!held?.wallet;
+  const walletLocked = !!lockedWallet;
+  // Bought from a wallet, the bank debit for the same money is the top-up
+  // that put it there — recorded as that transfer when ticked.
+  const bankPair = kind === "invest" ? (inv?.bankPair ?? null) : null;
+  const topUpFrom = lockedWallet && bankPair?.accountKey?.startsWith("account:") ? bankPair.accountKey : null;
+  const topUp = topUpFrom && closeBank ? { from: fundsOf(topUpFrom, funding), amount: bankPair!.amount } : null;
   const holdingOptions: NativeSelectOption[] = inv
     ? [
         ...inv.holdings.map((h) => ({
@@ -318,15 +376,42 @@ export function AlertRecordForm({
       ]
     : [];
 
-  // The side money leaves from, and whether it holds enough.
+  // The side money leaves from, and whether it holds enough (a wallet with
+  // the top-up going in first).
   const payer =
     kind === "transfer" && isIncome ? fundsOf(other, funding) : !isIncome ? own : null;
-  const short =
-    payer && payer.available != null && amtNum > payer.available + 0.005
+  const extra = topUp?.amount ?? 0;
+  const payShort =
+    payer && payer.available != null && amtNum > payer.available + extra + 0.005
       ? payer.limit
         ? `${payer.label} has ${money(Math.max(0, payer.available))} of its limit left — ${money(round2(amtNum - payer.available))} short.`
-        : `${payer.label} has ${money(payer.available)} — ${money(round2(amtNum - payer.available))} short. Record the money that came into it first, or pick another account.`
+        : `${payer.label} has ${money(payer.available)} — ${money(round2(amtNum - payer.available - extra))} short. ${
+            walletLocked && !topUp ? "Record the top-up into the wallet first." : "Record the money that came into it first, or pick another account."
+          }`
       : null;
+  const topUpShort =
+    topUp?.from && topUp.from.available != null && topUp.amount > topUp.from.available + 0.005
+      ? `${topUp.from.label} has ${money(topUp.from.available)} — not enough for the ${money(topUp.amount)} top-up. Record the money that came into it first.`
+      : null;
+  const short = payShort ?? topUpShort;
+
+  // A vehicle expense picks its vehicle, as the transaction dialog does.
+  const selectedCategory = view.categories.find((c) => c.id === categoryId);
+  const vehicleMode =
+    kind === "expense" && !isIncome && inVehicleCategoryTree(selectedCategory, view.categories);
+  const fuelMode = vehicleMode && selectedCategory?.name.toLowerCase() === "fuel";
+  const activeVehicles = view.vehicles.filter((v) => v.active);
+  const vehiclePick = vehicleId ?? (activeVehicles.length === 1 ? activeVehicles[0].id : "none");
+  const vehicle = vehicleMode ? (view.vehicles.find((v) => v.id === vehiclePick) ?? null) : null;
+  const fuelUnit = fuelUnitOf(vehicle?.fuelType ?? null);
+  const vehicleOptions: NativeSelectOption[] = [
+    { value: "none", label: "No vehicle" },
+    ...view.vehicles.map((v) => ({
+      value: v.id,
+      label: `${v.name}${v.registrationNo ? ` · ${v.registrationNo}` : ""}`,
+      hint: v.active ? v.kind.toLowerCase().replace(/_/g, " ") : "sold",
+    })),
+  ];
 
   const kinds: Array<{ key: Kind; label: string; hint: string }> = inv
     ? [{ key: "invest", label: "Mutual fund buy", hint: "Units into a holding" }]
@@ -352,7 +437,7 @@ export function AlertRecordForm({
     if (action === "record") {
       if (!(amtNum > 0)) return setError("Enter an amount more than ₹0.");
       if (!date) return setError("Pick a date.");
-      if (!source) return setError(isIncome ? "Pick where the money came in." : "Pick what it was paid from.");
+      if (!payKey) return setError(isIncome ? "Pick where the money came in." : "Pick what it was paid from.");
       if (own && !own.accountId) return setError(a.sourceNote ?? "That card isn't linked to an account — pick another.");
       if (kind === "transfer" && !other) {
         return setError(isIncome ? "Pick the account the money came from." : "Pick the account the money went to.");
@@ -365,6 +450,7 @@ export function AlertRecordForm({
       }
       if (kind === "invest") {
         if (!holdingId) return setError("Pick the fund this went into.");
+        if (holdingId === "new" && newName.trim().length < 2) return setError("Name the new holding.");
         if (!(Number(units) > 0) || !(Number(nav) > 0)) return setError("Enter the units and the NAV.");
       }
       if (short) return setError(short);
@@ -379,7 +465,7 @@ export function AlertRecordForm({
           : {
               action,
               kind,
-              source,
+              source: payKey,
               amount: amtNum,
               date,
               description,
@@ -388,6 +474,13 @@ export function AlertRecordForm({
                 ? {
                     categoryId: categoryId || null,
                     splits: ready.map((s) => ({ contactId: s.contactId, amount: s.amount, isRecoverable: s.isRecoverable })),
+                    ...(vehicle
+                      ? {
+                          vehicleId: vehicle.id,
+                          ...(fuelMode && Number(fuelQuantity) > 0 ? { fuelQuantity: Number(fuelQuantity) } : {}),
+                          ...(fuelMode && fuelOdometer ? { fuelOdometer: Number(fuelOdometer) } : {}),
+                        }
+                      : {}),
                   }
                 : { categoryId: null, splits: [] }),
               ...(kind === "transfer" ? { other, ...(pairFits && closePair ? { closePairId: pair!.id } : {}) } : {}),
@@ -398,9 +491,12 @@ export function AlertRecordForm({
               ...(kind === "invest"
                 ? {
                     investmentId: holdingId,
+                    ...(holdingId === "new"
+                      ? { newHolding: { name: newName.trim(), walletId: newWalletId === "none" ? null : newWalletId, sip: newSip } }
+                      : {}),
                     units: Number(units),
                     price: Number(nav),
-                    ...(inv?.bankPair && closeBank ? { closePairId: inv.bankPair.id } : {}),
+                    ...(bankPair && closeBank && (!lockedWallet || topUpFrom) ? { closePairId: bankPair.id } : {}),
                   }
                 : {}),
             },
@@ -583,17 +679,12 @@ export function AlertRecordForm({
             Coin allotment{inv.folio ? ` · folio ${inv.folio}` : ""} · {money(inv.invested)} into units
             {inv.stampDuty ? ` + ${money(inv.stampDuty)} stamp duty` : ""}
           </div>
-          <label className="block">
+          <div className="block">
             <span className="text-xs font-medium">Holding</span>
             <div className="mt-1">
               <NativeSelect
                 value={holdingId}
-                onChange={(id) => {
-                  setHoldingId(id);
-                  const next = inv.holdings.find((h) => h.id === id);
-                  if (next?.wallet) setSource(`account:${next.wallet.id}`);
-                  else if (held?.wallet) setSource(inv.bankPair?.accountKey ?? a.source ?? "");
-                }}
+                onChange={setHoldingId}
                 options={holdingOptions}
                 placeholder="Pick the fund"
                 searchable
@@ -601,15 +692,58 @@ export function AlertRecordForm({
               />
             </div>
             {holdingId === "new" ? (
-              <span className="mt-1 block text-[11px] text-muted-foreground">
-                Added as a new mutual fund holding, valued from AMFI&apos;s NAV.
-              </span>
-            ) : holdingId && holdingId === inv.suggestedHolding && inv.reminderDue ? (
-              <span className="mt-1 block text-[11px] text-muted-foreground">
-                Clears the SIP instalment due {dayLabel(inv.reminderDue)}.
-              </span>
-            ) : null}
-          </label>
+              <div className="mt-2 space-y-3 rounded-lg border bg-background p-3">
+                <label className="block">
+                  <span className="text-xs font-medium">New holding&apos;s name</span>
+                  <Input value={newName} onChange={(e) => setNewName(e.target.value)} maxLength={120} />
+                  <span className="mt-1 block text-[11px] text-muted-foreground">
+                    Valued at AMFI&apos;s latest NAV for this fund. It becomes a mutual fund holding on the Investments page.
+                  </span>
+                </label>
+                {wallets.length > 0 && (
+                  <div className="block">
+                    <span className="text-xs font-medium">Held in</span>
+                    <div className="mt-1">
+                      <NativeSelect
+                        value={newWalletId}
+                        onChange={setNewWallet}
+                        options={[
+                          { value: "none", label: "Not in a brokerage", hint: "paid from a bank account" },
+                          ...wallets.map((w) => ({ value: w.id, label: w.name, hint: formatINR(w.balance) })),
+                        ]}
+                      />
+                    </div>
+                  </div>
+                )}
+                <label className="flex items-start gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 h-4 w-4 accent-[var(--primary)]"
+                    checked={newSip}
+                    onChange={(e) => setNewSip(e.target.checked)}
+                  />
+                  <span>
+                    <b>It&apos;s a monthly SIP</b>
+                    <span className="block text-[11px] text-muted-foreground">
+                      {money(amtNum)} a month, next due {date ? dayLabel(monthOn(date)) : "a month on"} — reminders on the
+                      Reminders page, cleared by the next allotments.
+                    </span>
+                  </span>
+                </label>
+              </div>
+            ) : (
+              <>
+                {holdingId && holdingId === inv.suggestedHolding && inv.reminderDue && (
+                  <span className="mt-1 block text-[11px] text-muted-foreground">
+                    Clears the SIP instalment due {dayLabel(inv.reminderDue)}.
+                  </span>
+                )}
+                <button type="button" className="mt-1 block text-[11px] font-medium text-primary underline" onClick={() => setHoldingId("new")}>
+                  Not in the list? Add it as a new holding
+                </button>
+              </>
+            )}
+          </div>
           <div className="grid grid-cols-2 gap-3">
             <label className="block">
               <span className="text-xs font-medium">Units</span>
@@ -641,7 +775,7 @@ export function AlertRecordForm({
         <div className="mt-1">
           {walletLocked ? (
             <div className="rounded-md border bg-muted/40 px-3 py-2 text-sm">
-              {held!.wallet!.name}
+              {own?.label ?? held?.wallet?.name ?? "Brokerage wallet"}
               {own?.available != null && <span className="float-right text-muted-foreground">{formatINR(own.available)}</span>}
             </div>
           ) : (
@@ -656,7 +790,10 @@ export function AlertRecordForm({
           )}
         </div>
         {walletLocked ? (
-          <span className="mt-1 block text-[11px] text-muted-foreground">The fund is held there, so it&apos;s bought from that wallet.</span>
+          <span className="mt-1 block text-[11px] text-muted-foreground">
+            The fund is held there, so it&apos;s bought from that wallet.
+            {holdingId === "new" ? " Change “Held in” above to pay from a bank account." : ""}
+          </span>
         ) : a.sourceNote && !source ? (
           <span className="mt-1 block text-[11px] text-amber-600 dark:text-amber-400">{a.sourceNote}</span>
         ) : !a.source ? (
@@ -664,22 +801,37 @@ export function AlertRecordForm({
             Remembered for {a.sourceLabel} — later alerts from it fill this in.
           </span>
         ) : null}
-        {short && payer === own && <span className="mt-1 block text-[11px] text-destructive">{short}</span>}
+        {payShort && payer === own && <span className="mt-1 block text-[11px] text-destructive">{payShort}</span>}
       </label>
 
-      {kind === "invest" && inv?.bankPair && (
-        <label className="flex items-start gap-2 rounded-xl border border-sky-500/40 bg-sky-500/10 p-3 text-sm">
-          <input
-            type="checkbox"
-            className="mt-0.5 h-4 w-4 accent-[var(--primary)]"
-            checked={closeBank}
-            onChange={(e) => setCloseBank(e.target.checked)}
-          />
-          <span>
-            <b>It&apos;s the same money as the bank alert</b> {inv.bankPair.label} — close that one too, so it isn&apos;t counted twice.
-          </span>
-        </label>
-      )}
+      {bankPair &&
+        (lockedWallet && !topUpFrom ? (
+          <p className="rounded-xl border border-sky-500/40 bg-sky-500/10 p-3 text-[11px]">
+            The bank alert {bankPair.label} looks like the top-up into {own?.label ?? "the wallet"}. Pick its bank account on that
+            alert and record it as a transfer to the wallet.
+          </p>
+        ) : (
+          <label className="flex items-start gap-2 rounded-xl border border-sky-500/40 bg-sky-500/10 p-3 text-sm">
+            <input
+              type="checkbox"
+              className="mt-0.5 h-4 w-4 accent-[var(--primary)]"
+              checked={closeBank}
+              onChange={(e) => setCloseBank(e.target.checked)}
+            />
+            {lockedWallet ? (
+              <span>
+                <b>The bank alert {bankPair.label} is the top-up into {own?.label ?? "the wallet"}</b> — record it as that transfer
+                too, so the bank and the wallet both come out right.
+              </span>
+            ) : (
+              <span>
+                <b>It&apos;s the same money as the bank alert</b> {bankPair.label} — close that one too, so it isn&apos;t counted
+                twice.
+              </span>
+            )}
+          </label>
+        ))}
+      {topUpShort && <p className="text-[11px] text-destructive">{topUpShort}</p>}
 
       {kind === "transfer" && (
         <div className="space-y-3">
@@ -695,7 +847,7 @@ export function AlertRecordForm({
                 searchPlaceholder="Search accounts…"
               />
             </div>
-            {short && payer !== own && <span className="mt-1 block text-[11px] text-destructive">{short}</span>}
+            {payShort && payer !== own && <span className="mt-1 block text-[11px] text-destructive">{payShort}</span>}
           </label>
           {pairFits && (
             <label className="flex items-start gap-2 rounded-xl border border-sky-500/40 bg-sky-500/10 p-3 text-sm">
@@ -823,6 +975,55 @@ export function AlertRecordForm({
           </div>
           {view.prefill.note && categoryId === (view.prefill.categoryId ?? "") && (
             <span className="mt-1 block text-[11px] text-muted-foreground">{view.prefill.note}</span>
+          )}
+        </div>
+      )}
+
+      {vehicleMode && (
+        <div className="space-y-3 rounded-xl border bg-muted/30 p-3">
+          <div className="block">
+            <span className="text-xs font-medium">Vehicle</span>
+            <div className="mt-1">
+              <NativeSelect value={vehiclePick} onChange={setVehicleId} options={vehicleOptions} placeholder="Pick a vehicle" />
+            </div>
+            <span className="mt-1 block text-[11px] text-muted-foreground">
+              {view.vehicles.length === 0
+                ? "No vehicles yet — add one on the Vehicles page, then come back."
+                : `Tags this ${selectedCategory?.name.toLowerCase() ?? "expense"} to the vehicle, so its running costs add up on the Vehicles page.`}
+            </span>
+          </div>
+          {fuelMode && vehicle && (
+            fuelUnit ? (
+              <div className="space-y-1">
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="block">
+                    <span className="text-xs font-medium">Quantity ({fuelUnit.label})</span>
+                    <Input
+                      inputMode="decimal"
+                      value={fuelQuantity}
+                      onChange={(e) => setFuelQuantity(e.target.value.replace(/[^\d.]/g, "").slice(0, 10))}
+                      placeholder={fuelUnit.unit === "kWh" ? "12.5" : "8.45"}
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-xs font-medium">Odometer (km)</span>
+                    <Input
+                      inputMode="numeric"
+                      value={fuelOdometer}
+                      onChange={(e) => setFuelOdometer(e.target.value.replace(/\D/g, "").slice(0, 8))}
+                      placeholder="e.g. 42150"
+                    />
+                  </label>
+                </div>
+                <span className="block text-[11px] text-muted-foreground">
+                  Both optional — with them on every fill, the vehicle&apos;s page works out the mileage.
+                </span>
+              </div>
+            ) : (
+              <p className="text-[11px] text-muted-foreground">
+                {vehicle.name} has no fuel type set — set it on the Vehicles page to record litres, kWh or kg.
+              </p>
+            )
           )}
         </div>
       )}
