@@ -59,7 +59,15 @@ Mac. Mail is only read, never changed.
 A Coin "Allotment report" becomes a mutual fund purchase to confirm (units, NAV,
 stamp duty, folio — one alert per fund); the other investment emails are kept
 as "ignored" with the reason (a deposit the bank alert already shows, a CDSL or
-exchange confirmation, a statement).
+exchange confirmation, a statement). A fund with no holding yet is added as a
+new one from the form — named from AMFI, held in a brokerage wallet or not, as
+a monthly SIP or not. When the wallet pays, the bank debit for the same money
+is recorded as the top-up into the wallet; when the bank pays, it closes as
+already recorded.
+
+In the form, a vehicle expense (any category under Vehicle — Toll, Fuel, …)
+picks its vehicle as the transaction dialog does; Fuel also takes the litres
+(or kWh / kg) and the odometer for mileage.
 
 Parsed formats are in `src/lib/bank-alerts/parse.ts` and
 `src/lib/bank-alerts/parse-invest.ts`; run
