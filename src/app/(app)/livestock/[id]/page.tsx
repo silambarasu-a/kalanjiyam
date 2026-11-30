@@ -7,11 +7,15 @@ import useSWR, { mutate as globalMutate } from "swr";
 import {
   ArrowLeft,
   ArrowRight,
+  Archive,
   Plus,
+  RotateCcw,
   Stethoscope,
+  Trash2,
   Utensils,
   Activity,
 } from "lucide-react";
+import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -32,6 +36,8 @@ import {
   BatchActionDialog,
   type BatchActionTab,
 } from "@/components/livestock/batch-action-dialog";
+import { CloseBatchDialog } from "@/components/livestock/close-batch-dialog";
+import { DeleteBatchDialog } from "@/components/livestock/delete-batch-dialog";
 import { NavigatingCard } from "@/components/ui/navigating-card";
 import { formatDate } from "@/lib/utils";
 import { fetcher } from "@/lib/swr-fetcher";
@@ -172,6 +178,26 @@ export default function LivestockDetailPage() {
     tab: BatchActionTab;
   } | null>(null);
 
+  const [closeBatch, setCloseBatch] = useState<Batch | null>(null);
+  const [deleteBatch, setDeleteBatch] = useState<Batch | null>(null);
+  const listKey = `/api/livestock-batches?livestockId=${livestockId}&active=false`;
+
+  async function reopen(b: Batch) {
+    if (!confirm(`Reopen ${b.name}? It moves back to Active.`)) return;
+    const res = await fetch(`/api/livestock-batches/${b.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ active: true }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      toast.error(body.error ?? "Couldn't reopen the batch");
+      return;
+    }
+    toast.success(`${b.name} reopened`);
+    await Promise.all([globalMutate(listKey), globalMutate("/api/livestock")]);
+  }
+
   const batches = batchesRes?.batches ?? [];
   const active = batches.filter((b) => b.active);
   const closed = batches.filter((b) => !b.active);
@@ -287,11 +313,38 @@ export default function LivestockDetailPage() {
               onLogVaccination={() =>
                 setActionBatch({ batch: b, tab: "vaccination" })
               }
+              onClose={() => setCloseBatch(b)}
+              onReopen={() => reopen(b)}
+              onDelete={() => setDeleteBatch(b)}
             />
           ))}
         </div>
       )}
 
+      {closeBatch && (
+        <CloseBatchDialog
+          key={`close-${closeBatch.id}`}
+          open
+          onOpenChange={(o) => !o && setCloseBatch(null)}
+          batchId={closeBatch.id}
+          batchName={closeBatch.name}
+          isContract={closeBatch.productionType === "BROILER_CONTRACT"}
+          onClosed={() => {
+            toast.success(`${closeBatch.name} closed — it's under Closed now`);
+            void globalMutate(listKey);
+            void globalMutate("/api/livestock");
+          }}
+        />
+      )}
+      {deleteBatch && (
+        <DeleteBatchDialog
+          key={`delete-${deleteBatch.id}`}
+          open
+          onOpenChange={(o) => !o && setDeleteBatch(null)}
+          batch={{ id: deleteBatch.id, name: deleteBatch.name, livestockId, active: deleteBatch.active }}
+          onDeleted={() => toast.success(`${deleteBatch.name} deleted`)}
+        />
+      )}
       <CreateBatchDialog
         key={`create-${createBatchOpen}`}
         livestockId={livestockId}
@@ -323,11 +376,17 @@ function BatchCard({
   onRecordEvent,
   onLogFeed,
   onLogVaccination,
+  onClose,
+  onReopen,
+  onDelete,
 }: {
   batch: Batch;
   onRecordEvent: () => void;
   onLogFeed: () => void;
   onLogVaccination: () => void;
+  onClose: () => void;
+  onReopen: () => void;
+  onDelete: () => void;
 }) {
   const [nowMs] = useState(() => Date.now());
   const daysInCycle = Math.max(
@@ -429,29 +488,61 @@ function BatchCard({
       )}
 
       <div className="mt-3 flex flex-wrap items-center gap-1.5">
+        {batch.active ? (
+          <>
+            <Button
+              size="sm"
+              variant="outline"
+              className="gap-1"
+              onClick={stop(onRecordEvent)}
+            >
+              <Activity className="h-3.5 w-3.5" /> Event
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="gap-1"
+              onClick={stop(onLogFeed)}
+            >
+              <Utensils className="h-3.5 w-3.5" /> Feed
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="gap-1"
+              onClick={stop(onLogVaccination)}
+            >
+              <Stethoscope className="h-3.5 w-3.5" /> Vaccine
+            </Button>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label={`Close ${batch.name}`}
+              title="Close — move to Closed"
+              onClick={stop(onClose)}
+            >
+              <Archive className="h-3.5 w-3.5" />
+            </Button>
+          </>
+        ) : (
+          <Button
+            size="sm"
+            variant="outline"
+            className="gap-1"
+            onClick={stop(onReopen)}
+          >
+            <RotateCcw className="h-3.5 w-3.5" /> Reopen
+          </Button>
+        )}
         <Button
-          size="sm"
-          variant="outline"
-          className="gap-1"
-          onClick={stop(onRecordEvent)}
+          size="icon-sm"
+          variant="ghost"
+          aria-label={`Delete ${batch.name}`}
+          title="Delete"
+          className="text-destructive hover:text-destructive"
+          onClick={stop(onDelete)}
         >
-          <Activity className="h-3.5 w-3.5" /> Event
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          className="gap-1"
-          onClick={stop(onLogFeed)}
-        >
-          <Utensils className="h-3.5 w-3.5" /> Feed
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          className="gap-1"
-          onClick={stop(onLogVaccination)}
-        >
-          <Stethoscope className="h-3.5 w-3.5" /> Vaccine
+          <Trash2 className="h-3.5 w-3.5" />
         </Button>
         <span className="ml-auto inline-flex items-center gap-1 text-[11px] text-muted-foreground group-hover:text-foreground">
           Details <ArrowRight className="h-3 w-3" />

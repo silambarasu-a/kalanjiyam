@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import { livestockUpdateSchema } from "@/lib/validators-domain";
+import { batchDeleteBlocker, deleteBatches } from "@/lib/livestock-head";
 
 function err(e: unknown) {
   if (e instanceof WorkspaceAccessError) {
@@ -51,23 +52,41 @@ export async function PATCH(
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0].message }, { status: 400 });
     }
-    const livestock = await prisma.livestock.update({
-      where: { id },
-      data: {
-        name: parsed.data.name ?? existing.name,
-        species: parsed.data.species ?? existing.species,
-        description: parsed.data.description ?? existing.description,
-        active: parsed.data.active ?? existing.active,
-      },
+    const archiving = parsed.data.active === false && existing.active;
+    const { livestock, closed } = await prisma.$transaction(async (tx) => {
+      const livestock = await tx.livestock.update({
+        where: { id },
+        data: {
+          name: parsed.data.name ?? existing.name,
+          species: parsed.data.species ?? existing.species,
+          description: parsed.data.description ?? existing.description,
+          active: parsed.data.active ?? existing.active,
+        },
+      });
+      // Archiving puts the whole kind away: its open batches close today,
+      // as the batch page's Close does, so they stop showing up as active
+      // (head counts, pickers). Restoring leaves them closed.
+      const closed = archiving
+        ? await tx.livestockBatch.updateMany({
+            where: { livestockId: id, active: true },
+            data: { active: false, endDate: new Date(new Date().toISOString().slice(0, 10)) },
+          })
+        : { count: 0 };
+      return { livestock, closed: closed.count };
     });
-    return NextResponse.json({ id: livestock.id });
+    return NextResponse.json({ id: livestock.id, closedBatches: closed });
   } catch (e) {
     return err(e);
   }
 }
 
+/**
+ * Delete a livestock kind. With batches under it, `?batches=delete` deletes
+ * them too (their money entries stay in Transactions, untagged); without it
+ * the request is refused so nothing goes by accident.
+ */
 export async function DELETE(
-  _request: Request,
+  request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
   try {
@@ -77,14 +96,31 @@ export async function DELETE(
     if (!existing || existing.workspaceId !== ctx.workspaceId) {
       return NextResponse.json({ error: "Not found" }, { status: 404 });
     }
-    const batchCount = await prisma.livestockBatch.count({ where: { livestockId: id } });
-    if (batchCount > 0) {
+    const batches = await prisma.livestockBatch.findMany({
+      where: { livestockId: id },
+      select: { id: true },
+    });
+    const withBatches = new URL(request.url).searchParams.get("batches") === "delete";
+    if (batches.length > 0 && !withBatches) {
       return NextResponse.json(
-        { error: "Livestock has batches — close them first or archive instead." },
-        { status: 400 }
+        {
+          error: `${existing.name} has ${batches.length} batch${batches.length === 1 ? "" : "es"} — delete ${batches.length === 1 ? "it" : "them"} too, or archive ${existing.name} instead.`,
+          batchCount: batches.length,
+        },
+        { status: 409 }
       );
     }
-    await prisma.livestock.delete({ where: { id } });
+    const batchIds = batches.map((b) => b.id);
+    if (batchIds.length > 0) {
+      const blocker = await batchDeleteBlocker(batchIds);
+      if (blocker) return NextResponse.json({ error: blocker }, { status: 409 });
+    }
+    await prisma.$transaction(async (tx) => {
+      if (batchIds.length > 0) {
+        await deleteBatches(tx, { workspaceId: ctx.workspaceId, userId: ctx.userId, batchIds });
+      }
+      await tx.livestock.delete({ where: { id } });
+    });
     return NextResponse.json({ ok: true });
   } catch (e) {
     return err(e);

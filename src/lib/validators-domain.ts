@@ -539,6 +539,18 @@ export const livestockAnimalCreateSchema = z.object({
 export const livestockAnimalUpdateSchema = livestockAnimalCreateSchema
   .partial()
   .extend({ active: z.boolean().optional() });
+/**
+ * Adding an animal says how it joined the batch: one of the head already
+ * counted (just tagging it), or new — born here or bought — which records
+ * the birth / purchase and raises the head count.
+ */
+export const livestockAnimalAddSchema = livestockAnimalCreateSchema.extend({
+  joined: z.enum(["COUNTED", "BIRTH", "PURCHASE"]).default("COUNTED"),
+  joinedOn: z.string().optional().nullable(),
+  price: z.number().nonnegative().max(1e9).optional().nullable(),
+  accountId: z.string().uuid().optional().nullable(),
+  cardId: z.string().uuid().optional().nullable(),
+});
 
 // Json shape for the contract bonus / penalty tables. Kept as a Zod
 // object so the API rejects garbage Json before it hits the database.

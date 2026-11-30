@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { use, useState } from "react";
 import useSWR, { mutate as globalMutate } from "swr";
 import {
@@ -21,6 +22,7 @@ import {
   Scale,
   Skull,
   Stethoscope,
+  Trash2,
   Truck,
   Users,
   Utensils,
@@ -56,6 +58,7 @@ import { LogEggDialog } from "@/components/livestock/log-egg-dialog";
 import { LogHealthDialog } from "@/components/livestock/log-health-dialog";
 import { RecordLiftDialog } from "@/components/livestock/record-lift-dialog";
 import { CloseBatchDialog } from "@/components/livestock/close-batch-dialog";
+import { DeleteBatchDialog } from "@/components/livestock/delete-batch-dialog";
 import { EditBatchDialog } from "@/components/livestock/edit-batch-dialog";
 import { EditVaccinationDialog } from "@/components/livestock/edit-vaccination-dialog";
 import { EditFeedDialog } from "@/components/livestock/edit-feed-dialog";
@@ -278,6 +281,8 @@ export default function BatchDetailPage({
   const [healthOpen, setHealthOpen] = useState(false);
   const [liftOpen, setLiftOpen] = useState(false);
   const [closeOpen, setCloseOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const router = useRouter();
   const [editOpen, setEditOpen] = useState(false);
   const [actionTab, setActionTab] = useState<BatchActionTab | null>(null);
   const [editVaccination, setEditVaccination] = useState<
@@ -357,11 +362,10 @@ export default function BatchDetailPage({
     batch.productionType === "LAYER" ||
     batch.productionType === "COUNTRY_CHICKEN";
   const showWeighingsTab = batch.productionType !== "LAYER" && batch.productionType !== "DAIRY";
-  const showAnimalsTab =
-    batch.productionType === "DAIRY" ||
-    batch.productionType === "MEAT_GOAT" ||
-    batch.productionType === "MEAT_SHEEP" ||
-    batch.productionType === "DUAL_PURPOSE";
+  // Any batch can tag individual animals (a dairy cow, a breeding rooster
+  // in a country-chicken flock); bulk batches simply leave the tab empty.
+  const showAnimalsTab = true;
+  const taggedActive = animals.filter((a) => a.active).length;
 
   const daysInCycle =
     analytics?.daysInCycle ??
@@ -548,8 +552,12 @@ export default function BatchDetailPage({
     );
     if (res.ok) refresh();
   }
-  async function deleteAnimal(id: string) {
-    if (!confirm("Delete this animal? Inactive animals are kept for history.")) return;
+  async function deleteAnimal(a: BatchDetail["animals"][number]) {
+    const msg = a.active
+      ? `Delete #${a.tagNumber}? Only its tag goes — the head count stays ${batch.currentCount}. If it was added by mistake as born or bought, also delete that entry under Movements. To keep its history instead, edit it and turn off "In the herd".`
+      : `Delete #${a.tagNumber}? It's no longer in the herd; deleting removes it from the list for good.`;
+    if (!confirm(msg)) return;
+    const id = a.id;
     const res = await fetch(
       `/api/livestock-batches/${batchId}/animals/${id}`,
       { method: "DELETE" },
@@ -763,6 +771,14 @@ export default function BatchDetailPage({
               onClick={() => setEditOpen(true)}
             >
               <Pencil className="h-3.5 w-3.5" /> Edit
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="gap-1 text-destructive hover:text-destructive"
+              onClick={() => setDeleteOpen(true)}
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Delete
             </Button>
           </div>
         </div>
@@ -1576,10 +1592,21 @@ export default function BatchDetailPage({
         {showAnimalsTab && (
           <TabsContent value="animals" className="space-y-3">
             <div className="flex items-center justify-between">
-              <p className="text-[11px] text-muted-foreground">
-                Optional per-animal tracking. Inactive animals stay for
-                history but won&rsquo;t count toward the live head.
-              </p>
+              <div className="space-y-1 text-[11px] text-muted-foreground">
+                <p>
+                  {taggedActive} of {batch.currentCount} head tagged. Tag the
+                  ones you want to follow one by one — milk, weight, health.
+                </p>
+                {taggedActive > batch.currentCount && (
+                  <p className="text-amber-700 dark:text-amber-400">
+                    {taggedActive - batch.currentCount} tagged{" "}
+                    {taggedActive - batch.currentCount === 1 ? "animal isn't" : "animals aren't"}{" "}
+                    in the head count ({batch.currentCount}). Record how{" "}
+                    {taggedActive - batch.currentCount === 1 ? "it" : "they"} joined
+                    with Event → Birth or Purchase, so a later death or sale can be recorded.
+                  </p>
+                )}
+              </div>
               <Button
                 size="sm"
                 variant="outline"
@@ -1656,7 +1683,7 @@ export default function BatchDetailPage({
                             </button>
                             <button
                               type="button"
-                              onClick={() => deleteAnimal(a.id)}
+                              onClick={() => deleteAnimal(a)}
                               className="text-[10px] text-destructive hover:underline"
                             >
                               Delete
@@ -2178,11 +2205,20 @@ export default function BatchDetailPage({
         }}
         onSaved={refresh}
       />
+      <DeleteBatchDialog
+        key={`delete-${deleteOpen}`}
+        open={deleteOpen}
+        onOpenChange={setDeleteOpen}
+        batch={{ id: batch.id, name: batch.name, livestockId, active: batch.active }}
+        onDeleted={() => router.replace(`/livestock/${livestockId}`)}
+      />
       <AnimalFormDialog
         key={`animal-${editAnimal?.id ?? "new"}-${animalOpen}`}
         open={animalOpen}
         onOpenChange={setAnimalOpen}
         batchId={batchId}
+        headCount={batch.currentCount}
+        taggedActive={taggedActive}
         initial={
           editAnimal
             ? {
@@ -2194,6 +2230,7 @@ export default function BatchDetailPage({
                 breed: editAnimal.breed ?? "",
                 color: editAnimal.color ?? "",
                 notes: editAnimal.notes ?? "",
+                active: editAnimal.active,
               }
             : undefined
         }

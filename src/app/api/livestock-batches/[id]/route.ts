@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import { livestockBatchUpdateSchema } from "@/lib/validators-domain";
+import { batchDeleteBlocker, deleteBatches } from "@/lib/livestock-head";
 
 function err(e: unknown) {
   if (e instanceof WorkspaceAccessError) {
@@ -323,6 +324,11 @@ export async function PATCH(
   }
 }
 
+/**
+ * Delete a batch with everything recorded under it. Money entries stay in
+ * Transactions, untagged (see deleteBatches); a lease against the batch has
+ * to be changed first.
+ */
 export async function DELETE(
   _request: Request,
   context: { params: Promise<{ id: string }> }
@@ -332,15 +338,12 @@ export async function DELETE(
     const { id } = await context.params;
     const batch = await loadBatch(id, ctx.workspaceId);
     if (!batch) return NextResponse.json({ error: "Not found" }, { status: 404 });
-    const eventCount = await prisma.livestockEvent.count({ where: { batchId: id } });
-    if (eventCount > 0) {
-      return NextResponse.json(
-        { error: "Batch has events — close it (active=false) instead of deleting." },
-        { status: 400 }
-      );
-    }
-    await prisma.livestockBatch.delete({ where: { id } });
-    return NextResponse.json({ ok: true });
+    const blocker = await batchDeleteBlocker([id]);
+    if (blocker) return NextResponse.json({ error: blocker }, { status: 409 });
+    await prisma.$transaction((tx) =>
+      deleteBatches(tx, { workspaceId: ctx.workspaceId, userId: ctx.userId, batchIds: [id] }),
+    );
+    return NextResponse.json({ ok: true, livestockId: batch.livestockId });
   } catch (e) {
     return err(e);
   }

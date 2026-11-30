@@ -57,7 +57,8 @@ export function CloseBatchDialog({
   batchId: string;
   batchName: string;
   isContract: boolean;
-  netPnL: number;
+  /** Fetched from the batch when not given (the batches list has no P&L). */
+  netPnL?: number;
   onClosed: () => void;
 }) {
   const { data: analyticsRes } = useSWR<{ analytics: Analytics }>(
@@ -65,6 +66,11 @@ export function CloseBatchDialog({
     fetcher,
   );
   const analytics = analyticsRes?.analytics;
+  const { data: detailRes } = useSWR<{ summary: { net: number } }>(
+    open && netPnL === undefined ? `/api/livestock-batches/${batchId}` : null,
+    fetcher,
+  );
+  const net = netPnL ?? detailRes?.summary.net ?? 0;
   const [endDate, setEndDate] = useState(() =>
     new Date().toISOString().slice(0, 10),
   );
@@ -107,9 +113,9 @@ export function CloseBatchDialog({
         </DialogHeader>
         <div className="space-y-4">
           <p className="text-xs text-muted-foreground">
-            Closing the batch locks it from new entries (you can still
-            view and edit history). Re-open by editing the batch and
-            flipping it back to active.
+            Closing moves the batch to Closed: it stops counting toward
+            your live head and keeps all its history. Reopen it any time
+            from the batch page.
           </p>
 
           {analytics ? (
@@ -183,14 +189,14 @@ export function CloseBatchDialog({
                 <div className="mt-3 border-t pt-2.5">
                   <div className="flex items-center justify-between">
                     <span className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                      {netPnL >= 0 ? "Net P&L" : "Net loss"}
+                      {net >= 0 ? "Net P&L" : "Net loss"}
                     </span>
                     <span
                       className={`text-base font-semibold tabular-nums ${
-                        netPnL < 0 ? "text-destructive" : ""
+                        net < 0 ? "text-destructive" : ""
                       }`}
                     >
-                      {formatINR(Math.abs(netPnL))}
+                      {formatINR(Math.abs(net))}
                     </span>
                   </div>
                 </div>

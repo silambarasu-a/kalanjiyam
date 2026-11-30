@@ -4,6 +4,8 @@ import { toast } from "sonner";
 import { useEffect, useState } from "react";
 import useSWR, { mutate as globalMutate } from "swr";
 import {
+  Archive,
+  ArchiveRestore,
   ArrowRight,
   Gauge,
   MapPin,
@@ -83,8 +85,58 @@ export default function LivestockPage() {
   );
   const [editOpen, setEditOpen] = useState<Livestock | "new" | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
 
-  const items = data?.livestock ?? [];
+  const all = data?.livestock ?? [];
+  const items = all.filter((l) => l.active);
+  const archived = all.filter((l) => !l.active);
+
+  async function setArchived(l: Livestock, archive: boolean) {
+    if (
+      archive &&
+      !confirm(
+        l.activeBatchCount > 0
+          ? `Archive ${l.name}? Its ${l.activeBatchCount} active batch${l.activeBatchCount === 1 ? " is" : "es are"} closed today; everything stays for history and you can restore it.`
+          : `Archive ${l.name}? It moves to Archived, with its history; you can restore it.`,
+      )
+    )
+      return;
+    const res = await fetch(`/api/livestock/${l.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ active: !archive }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      toast.error(body.error ?? "Failed");
+      return;
+    }
+    toast.success(archive ? `${l.name} archived` : `${l.name} restored — reopen its batches from its page`);
+    globalMutate("/api/livestock");
+  }
+
+  async function remove(l: Livestock) {
+    if (!confirm(`Delete ${l.name}?`)) return;
+    let res = await fetch(`/api/livestock/${l.id}`, { method: "DELETE" });
+    let body = await res.json().catch(() => ({}));
+    if (res.status === 409 && typeof body.batchCount === "number") {
+      const n = body.batchCount as number;
+      if (
+        !confirm(
+          `${l.name} has ${n} batch${n === 1 ? "" : "es"}. Delete ${n === 1 ? "it" : "them"} too, with everything recorded under ${n === 1 ? "it" : "them"}? Money entries stay in Transactions, untagged. This can't be undone — archive it instead to keep the history.`,
+        )
+      )
+        return;
+      res = await fetch(`/api/livestock/${l.id}?batches=delete`, { method: "DELETE" });
+      body = await res.json().catch(() => ({}));
+    }
+    if (!res.ok) {
+      toast.error(body.error ?? "Failed");
+      return;
+    }
+    toast.success(`${l.name} deleted`);
+    globalMutate("/api/livestock");
+  }
   const totalHead = items.reduce((s, l) => s + l.totalCount, 0);
   const totalBatches = items.reduce((s, l) => s + l.activeBatchCount, 0);
   const contracts = contractsRes?.contracts ?? [];
@@ -138,7 +190,7 @@ export default function LivestockPage() {
           <Skeleton className="h-28" />
           <Skeleton className="h-28" />
         </div>
-      ) : items.length === 0 ? (
+      ) : items.length === 0 && archived.length === 0 ? (
         <div className="rounded-xl border border-dashed bg-card p-10 text-center">
           <PawPrint className="mx-auto h-8 w-8 text-muted-foreground" />
           <p className="mt-3 text-sm font-medium">No livestock yet</p>
@@ -154,27 +206,50 @@ export default function LivestockPage() {
           </Button>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-          {items.map((l) => (
-            <LivestockCard
-              key={l.id}
-              livestock={l}
-              onEdit={() => setEditOpen(l)}
-              onDelete={async () => {
-                if (!confirm(`Delete ${l.name}?`)) return;
-                const res = await fetch(`/api/livestock/${l.id}`, {
-                  method: "DELETE",
-                });
-                if (!res.ok) {
-                  const body = await res.json().catch(() => ({}));
-                  toast.error(body.error ?? "Failed");
-                  return;
-                }
-                toast.success("Deleted");
-                globalMutate("/api/livestock");
-              }}
-            />
-          ))}
+        <div className="space-y-3">
+          {items.length === 0 ? (
+            <p className="rounded-xl border border-dashed bg-card p-6 text-center text-xs text-muted-foreground">
+              Everything is archived. Add new livestock, or restore one below.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              {items.map((l) => (
+                <LivestockCard
+                  key={l.id}
+                  livestock={l}
+                  onEdit={() => setEditOpen(l)}
+                  onArchive={() => setArchived(l, true)}
+                  onDelete={() => remove(l)}
+                />
+              ))}
+            </div>
+          )}
+          {archived.length > 0 && (
+            <div className="space-y-3">
+              <button
+                type="button"
+                onClick={() => setShowArchived((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+                aria-expanded={showArchived}
+              >
+                <Archive className="h-3.5 w-3.5" />
+                Archived ({archived.length}) {showArchived ? "— hide" : "— show"}
+              </button>
+              {showArchived && (
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {archived.map((l) => (
+                    <LivestockCard
+                      key={l.id}
+                      livestock={l}
+                      onEdit={() => setEditOpen(l)}
+                      onRestore={() => setArchived(l, false)}
+                      onDelete={() => remove(l)}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -296,10 +371,14 @@ export default function LivestockPage() {
 function LivestockCard({
   livestock,
   onEdit,
+  onArchive,
+  onRestore,
   onDelete,
 }: {
   livestock: Livestock;
   onEdit: () => void;
+  onArchive?: () => void;
+  onRestore?: () => void;
   onDelete: () => void;
 }) {
   const stop = (handler: () => void) => (e: React.MouseEvent) => {
@@ -346,6 +425,28 @@ function LivestockCard({
           >
             <Pencil className="h-4 w-4" />
           </Button>
+          {onArchive && (
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={stop(onArchive)}
+              aria-label="Archive"
+              title="Archive"
+            >
+              <Archive className="h-4 w-4" />
+            </Button>
+          )}
+          {onRestore && (
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={stop(onRestore)}
+              aria-label="Restore"
+              title="Restore"
+            >
+              <ArchiveRestore className="h-4 w-4" />
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="icon"

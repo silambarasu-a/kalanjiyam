@@ -2,16 +2,14 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { auth } from "@/lib/auth";
 import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
-import { canAccessRecord } from "@/lib/permissions";
 import { livestockEventCreateSchema } from "@/lib/validators-domain";
-import {
-  LivestockEventType,
-  TransactionKind,
-  TransactionType,
-} from "@/generated/prisma/client";
 import { resolveLivestockCategoryId } from "@/lib/livestock-category";
+import { LivestockError, recordHeadEvent, resolvePaySource } from "@/lib/livestock-head";
 
 function err(e: unknown) {
+  if (e instanceof LivestockError) {
+    return NextResponse.json({ error: e.message }, { status: e.status });
+  }
   if (e instanceof WorkspaceAccessError) {
     return NextResponse.json({ error: e.message }, { status: e.status });
   }
@@ -43,20 +41,14 @@ export async function POST(
       return NextResponse.json({ error: "Not found" }, { status: 404 });
     }
 
-    let resolvedAccountId: string | null = data.accountId ?? null;
-    if (data.cardId) {
-      const card = await prisma.card.findUnique({ where: { id: data.cardId } });
-      if (!card || card.workspaceId !== ctx.workspaceId) {
-        return NextResponse.json({ error: "Card not found" }, { status: 404 });
-      }
-      if (!canAccessRecord(session, card)) {
-        return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-      }
-      resolvedAccountId = card.accountId ?? resolvedAccountId;
-    }
+    const pay = await resolvePaySource(session, ctx.workspaceId, data.accountId, data.cardId);
 
     const isFinancial = data.eventType === "PURCHASE" || data.eventType === "SALE";
-    if (isFinancial && !resolvedAccountId) {
+    const totalAmount =
+      data.unitValue != null ? Number((data.unitValue * data.count).toFixed(2)) : 0;
+    // A free animal (a gift, a ₹0 transfer between batches) moves no money,
+    // so it needs no account.
+    if (isFinancial && totalAmount > 0 && !pay.accountId) {
       return NextResponse.json(
         { error: "Pick an account or card for purchase/sale" },
         { status: 400 }
@@ -76,13 +68,6 @@ export async function POST(
       );
     }
 
-    const delta =
-      data.eventType === "PURCHASE" || data.eventType === "BIRTH"
-        ? data.count
-        : -data.count;
-    const totalAmount =
-      data.unitValue != null ? Number((data.unitValue * data.count).toFixed(2)) : 0;
-
     // Look up the right category so the transaction shows up bucketed
     // correctly on the cashflow / agri-income reports. Null is tolerated
     // when the seed is missing (event still succeeds, txn just gets
@@ -91,55 +76,23 @@ export async function POST(
       ? await resolveLivestockCategoryId(ctx.workspaceId, data.eventType)
       : null;
 
-    const created = await prisma.$transaction(async (tx) => {
-      let txnId: string | null = null;
-      if (isFinancial && totalAmount > 0) {
-        const txn = await tx.transaction.create({
-          data: {
-            workspaceId: ctx.workspaceId,
-            type:
-              data.eventType === "SALE"
-                ? TransactionType.INCOME
-                : TransactionType.EXPENSE,
-            kind:
-              data.eventType === "SALE"
-                ? TransactionKind.AGRI_INCOME
-                : TransactionKind.FARM_DEV,
-            categoryId,
-            amount: totalAmount,
-            description: `${data.eventType === "SALE" ? "Sale" : "Purchase"} of ${data.count} (${data.notes ?? "livestock"})`,
-            date: new Date(data.date),
-            accountId: resolvedAccountId,
-            cardId: data.cardId ?? null,
-            livestockBatchId: id,
-            userId: ctx.userId,
-            createdByUserId: ctx.userId,
-          },
-        });
-        txnId = txn.id;
-      }
-      const evt = await tx.livestockEvent.create({
-        data: {
-          batchId: id,
-          eventType: data.eventType as LivestockEventType,
-          date: new Date(data.date),
-          count: data.count,
-          unitValue: data.unitValue ?? null,
-          // Phase-1 added these to the schema + validator; the route
-          // wasn't reading them. Now per-kg sale/purchase + lift event
-          // both land here with weight context preserved.
-          avgWeightKg: data.avgWeightKg ?? null,
-          totalWeightKg: data.totalWeightKg ?? null,
-          notes: data.notes,
-          transactionId: txnId,
-        },
-      });
-      await tx.livestockBatch.update({
-        where: { id },
-        data: { currentCount: { increment: delta } },
-      });
-      return evt;
-    });
+    const created = await prisma.$transaction((tx) =>
+      recordHeadEvent(tx, {
+        workspaceId: ctx.workspaceId,
+        userId: ctx.userId,
+        batchId: id,
+        eventType: data.eventType,
+        date: new Date(data.date),
+        count: data.count,
+        unitValue: data.unitValue ?? null,
+        avgWeightKg: data.avgWeightKg ?? null,
+        totalWeightKg: data.totalWeightKg ?? null,
+        notes: data.notes,
+        accountId: pay.accountId,
+        cardId: pay.cardId,
+        categoryId,
+      }),
+    );
 
     return NextResponse.json({ id: created.id });
   } catch (e) {

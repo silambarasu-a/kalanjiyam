@@ -1,9 +1,15 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
-import { livestockAnimalCreateSchema } from "@/lib/validators-domain";
+import { auth } from "@/lib/auth";
+import { livestockAnimalAddSchema } from "@/lib/validators-domain";
+import { resolveLivestockCategoryId } from "@/lib/livestock-category";
+import { LivestockError, recordHeadEvent, resolvePaySource } from "@/lib/livestock-head";
 
 function err(e: unknown) {
+  if (e instanceof LivestockError) {
+    return NextResponse.json({ error: e.message }, { status: e.status });
+  }
   if (e instanceof WorkspaceAccessError) {
     return NextResponse.json({ error: e.message }, { status: e.status });
   }
@@ -57,11 +63,12 @@ export async function POST(
 ) {
   try {
     const ctx = await requireWorkspace("livestock", "write");
+    const session = await auth();
     const { id } = await context.params;
     const batch = await loadBatch(id, ctx.workspaceId);
     if (!batch) return NextResponse.json({ error: "Not found" }, { status: 404 });
     const body = await request.json();
-    const parsed = livestockAnimalCreateSchema.safeParse(body);
+    const parsed = livestockAnimalAddSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
         { error: parsed.error.issues[0].message },
@@ -69,18 +76,68 @@ export async function POST(
       );
     }
     const d = parsed.data;
+
+    // Tagging one of the head already counted only works while some of the
+    // head has no tag yet; otherwise the animal is new and the count rises.
+    if (d.joined === "COUNTED") {
+      const tagged = await prisma.livestockAnimal.count({ where: { batchId: id, active: true } });
+      if (tagged >= batch.currentCount) {
+        return NextResponse.json(
+          {
+            error:
+              batch.currentCount === 0
+                ? "The head count is 0 — say whether it was born here or bought, so it's counted."
+                : `All ${batch.currentCount} head already have tags — say whether this one was born here or bought, so it's counted.`,
+          },
+          { status: 400 },
+        );
+      }
+    }
+    const price = d.joined === "PURCHASE" ? (d.price ?? 0) : 0;
+    const pay =
+      price > 0
+        ? await resolvePaySource(session, ctx.workspaceId, d.accountId, d.cardId)
+        : { accountId: null, cardId: null };
+    if (price > 0 && !pay.accountId) {
+      return NextResponse.json({ error: "Pick the account it was paid from." }, { status: 400 });
+    }
+    const joinedOn = d.joinedOn || (d.joined === "BIRTH" ? d.dob : null) || new Date().toISOString().slice(0, 10);
+    const label = `#${d.tagNumber}${d.name ? ` ${d.name}` : ""}`;
+    const categoryId =
+      d.joined === "PURCHASE" && price > 0
+        ? await resolveLivestockCategoryId(ctx.workspaceId, "PURCHASE")
+        : null;
+
     try {
-      const row = await prisma.livestockAnimal.create({
-        data: {
-          batchId: id,
-          tagNumber: d.tagNumber,
-          name: d.name ?? null,
-          sex: d.sex,
-          dob: d.dob ? new Date(d.dob) : null,
-          breed: d.breed ?? null,
-          color: d.color ?? null,
-          notes: d.notes ?? null,
-        },
+      const row = await prisma.$transaction(async (tx) => {
+        const animal = await tx.livestockAnimal.create({
+          data: {
+            batchId: id,
+            tagNumber: d.tagNumber,
+            name: d.name ?? null,
+            sex: d.sex,
+            dob: d.dob ? new Date(d.dob) : null,
+            breed: d.breed ?? null,
+            color: d.color ?? null,
+            notes: d.notes ?? null,
+          },
+        });
+        if (d.joined !== "COUNTED") {
+          await recordHeadEvent(tx, {
+            workspaceId: ctx.workspaceId,
+            userId: ctx.userId,
+            batchId: id,
+            eventType: d.joined,
+            date: new Date(joinedOn),
+            count: 1,
+            unitValue: d.joined === "PURCHASE" ? price : null,
+            notes: label,
+            accountId: pay.accountId,
+            cardId: pay.cardId,
+            categoryId,
+          });
+        }
+        return animal;
       });
       return NextResponse.json({ id: row.id });
     } catch (e) {
