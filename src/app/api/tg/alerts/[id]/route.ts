@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import {
   connectionForTelegramUser,
   FormError,
+  formSearch,
   formSubmit,
   formView,
 } from "@/lib/bank-alerts/service";
@@ -32,6 +33,12 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   try {
     const conn = await connectionFrom(request);
     const { id } = await context.params;
+    const url = new URL(request.url);
+    const search = url.searchParams.get("search");
+    // The form's fund and stock pickers search through here.
+    if (search === "fund" || search === "stock") {
+      return NextResponse.json(await formSearch(conn, search, url.searchParams.get("q") ?? ""));
+    }
     return NextResponse.json(await formView(conn, id));
   } catch (e) {
     return err(e);

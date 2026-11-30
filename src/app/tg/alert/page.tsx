@@ -53,8 +53,8 @@ function TelegramForm() {
   }, []);
 
   const request = useCallback(
-    (method: "GET" | "POST", body?: unknown) =>
-      fetch(`/api/tg/alerts/${id}`, {
+    (method: "GET" | "POST", body?: unknown, query?: string) =>
+      fetch(`/api/tg/alerts/${id}${query ?? ""}`, {
         method,
         headers: {
           "x-telegram-init-data": initData ?? "",

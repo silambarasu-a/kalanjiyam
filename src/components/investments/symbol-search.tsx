@@ -23,6 +23,17 @@ interface Props {
   placeholder?: string;
   showHint?: boolean;
   autoFocus?: boolean;
+  /**
+   * How to search — the app's /api/market/search by default. Callers
+   * without an app session (the Telegram Mini App) pass their own.
+   */
+  search?: (q: string) => Promise<SymbolSearchResult[]>;
+}
+
+async function searchApp(q: string): Promise<SymbolSearchResult[]> {
+  const res = await fetch(`/api/market/search?q=${encodeURIComponent(q)}`);
+  const data = (await res.json()) as SymbolSearchResult[] | { error: string };
+  return Array.isArray(data) ? data : [];
 }
 
 /**
@@ -39,6 +50,7 @@ export function SymbolSearch({
   placeholder,
   showHint = true,
   autoFocus,
+  search = searchApp,
 }: Props) {
   const [query, setQuery] = useState(value || "");
   const [results, setResults] = useState<SymbolSearchResult[]>([]);
@@ -118,10 +130,9 @@ export function SymbolSearch({
     debounceRef.current = setTimeout(async () => {
       setLoading(true);
       try {
-        const res = await fetch(`/api/market/search?q=${encodeURIComponent(upper)}`);
-        const data = (await res.json()) as SymbolSearchResult[] | { error: string };
+        const data = await search(upper);
         if (seq !== seqRef.current) return;
-        setResults(Array.isArray(data) ? data : []);
+        setResults(data);
         setSearched(true);
       } catch {
         if (seq === seqRef.current) {

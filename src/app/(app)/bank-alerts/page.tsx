@@ -301,8 +301,8 @@ export default function BankAlertsPage() {
   }
 
   const recordRequest = useCallback(
-    (method: "GET" | "POST", body?: unknown) =>
-      fetch(`/api/bank-alerts/${recordId}/form`, {
+    (method: "GET" | "POST", body?: unknown, query?: string) =>
+      fetch(`/api/bank-alerts/${recordId}/form${query ?? ""}`, {
         method,
         headers: body ? { "content-type": "application/json" } : undefined,
         body: body ? JSON.stringify(body) : undefined,

@@ -11,14 +11,19 @@ export const formSubmitSchema = z.discriminatedUnion("action", [
     purpose: z.enum(["owed", "settle", "none"]).optional(),
     leftover: z.enum(["OBLIGATION", "GIFT", "ADVANCE"]).optional(),
     investmentId: z.union([z.literal("new"), z.string().uuid()]).optional(),
-    /** With investmentId "new": what the new holding is called, where it's held, and whether it's a SIP. */
+    /** With investmentId "new": what the new holding is, what it's called and where it's held. */
     newHolding: z
       .object({
+        kind: z.enum(["MUTUAL_FUND", "SIP", "STOCK"]),
         name: z.string().trim().min(2, "Name the new holding").max(120),
         walletId: z.string().uuid().nullable(),
-        sip: z.boolean(),
+        schemeCode: z.string().regex(/^\d{3,8}$/, "Pick the fund from the list").nullable().optional(),
+        symbol: z.string().trim().regex(/^[A-Za-z0-9&.\-^]{1,24}$/, "Pick the stock from the list").nullable().optional(),
+        exchange: z.string().max(12).nullable().optional(),
       })
       .optional(),
+    /** A bank debit bought from a wallet: what the buy cost. */
+    cost: z.number().finite().positive("Enter what the purchase cost").max(1e10).optional(),
     units: z.number().finite().positive("Enter the units").max(1e9).optional(),
     price: z.number().finite().positive("Enter the NAV").max(1e9).optional(),
     other: z.string().regex(/^account:[0-9a-f-]{36}$/, "Pick the other account").optional(),

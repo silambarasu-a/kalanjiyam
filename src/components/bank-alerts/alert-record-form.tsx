@@ -38,11 +38,29 @@ import {
   type FundingSourceKind,
 } from "@/lib/funding-sources";
 import { inVehicleCategoryTree } from "@/lib/vehicle-category";
+import type { MfSearchResult, SymbolSearchResult } from "@/lib/market-search";
+import {
+  NewHoldingPanel,
+  draftProblem,
+  draftSchemeCode,
+  emptyDraft,
+  type HoldingKind,
+  type NewHoldingDraft,
+} from "./new-holding-panel";
 import { cn, formatINR } from "@/lib/utils";
 
 type Kind = "expense" | "transfer" | "card" | "contact" | "invest";
 type Purpose = "owed" | "settle" | "none";
 type LeftoverKind = "OBLIGATION" | "GIFT" | "ADVANCE";
+
+type HoldingRow = {
+  id: string;
+  name: string;
+  kind: string;
+  symbol: string | null;
+  units: number;
+  wallet: { id: string; name: string } | null;
+};
 
 export type AlertFormView = {
   alert: {
@@ -77,13 +95,16 @@ export type AlertFormView = {
       invested: number;
       stampDuty: number;
       total: number;
-      holdings: Array<{ id: string; name: string; units: number; wallet: { id: string; name: string } | null }>;
+      holdings: HoldingRow[];
       suggestedHolding: string | null;
       reminderDue: string | null;
       /** A new holding's name unless renamed: AMFI's name for the scheme. */
       newName: string;
+      newSchemeCode: string | null;
       bankPair: { id: string; amount: number; label: string; accountKey: string | null } | null;
     } | null;
+    /** Any other debit: the holdings it can be recorded as buying into (null when investments are off-limits). */
+    buy: { holdings: HoldingRow[] } | null;
   };
   prefill: { categoryId: string | null; description: string; note: string | null };
   funding: { accounts: FundingAccount[]; cards: FundingCard[]; order: FundingSourceKind[] };
@@ -125,6 +146,16 @@ function fuelUnitOf(fuelType: string | null): { unit: string; label: string } | 
   if (fuelType === "ELECTRIC") return { unit: "kWh", label: "Units (kWh)" };
   if (fuelType === "CNG") return { unit: "kg", label: "Kg" };
   return { unit: "L", label: "Litres" };
+}
+
+/**
+ * Where a new holding of this kind most likely goes: the wallet most such
+ * holdings are kept in — for a stock, failing that, the only wallet there is.
+ */
+function defaultWallet(kind: HoldingKind, rows: HoldingRow[], wallets: Array<{ id: string }>): string {
+  const same = rows.filter((r) => (kind === "STOCK") === (r.kind === "STOCK"));
+  const stockFallback = kind === "STOCK" ? (usualWallet(rows) ?? (wallets.length === 1 ? wallets[0].id : null)) : null;
+  return usualWallet(same) ?? stockFallback ?? "none";
 }
 
 /** The brokerage wallet most of these holdings are kept in — where a new one likely goes. */
@@ -177,7 +208,8 @@ export function AlertRecordForm({
   showTitle = true,
 }: {
   alertId: string;
-  request: (method: "GET" | "POST", body?: unknown) => Promise<Response>;
+  /** Calls the form's API; `query` reaches its fund and stock search ("?search=fund&q=…"). */
+  request: (method: "GET" | "POST", body?: unknown, query?: string) => Promise<Response>;
   /** Called after a save or skip, with what happened. */
   onDone?: (message: string, status: string) => void;
   /** The finished view's Close button (Telegram closes its window). */
@@ -202,10 +234,9 @@ export function AlertRecordForm({
   const [units, setUnits] = useState("");
   const [nav, setNav] = useState("");
   const [closeBank, setCloseBank] = useState(true);
-  const [newName, setNewName] = useState("");
-  /** The new holding's wallet id, or "none"; null until changed — then the usual wallet. */
-  const [newWallet, setNewWallet] = useState<string | null>(null);
-  const [newSip, setNewSip] = useState(false);
+  const [draft, setDraft] = useState<NewHoldingDraft>(emptyDraft("MUTUAL_FUND"));
+  /** A debit bought from a wallet: what the buy cost; "" until typed — then quantity × price. */
+  const [cost, setCost] = useState("");
   /** The vehicle picked, or "none"; null until changed — then the only vehicle, if there's one. */
   const [vehicleId, setVehicleId] = useState<string | null>(null);
   const [fuelQuantity, setFuelQuantity] = useState("");
@@ -252,11 +283,17 @@ export function AlertRecordForm({
       setCategoryId(v.prefill.categoryId ?? "");
       setDescription(v.record.defaultKind === "expense" ? v.prefill.description : "");
       const inv = v.record.invest;
+      // A debit recorded as an investment most often buys a stock.
+      if (!inv) setDraft(emptyDraft("STOCK"));
       if (inv) {
         setHoldingId(inv.suggestedHolding ?? "new");
         setUnits(String(inv.units));
         setNav(String(inv.nav));
-        setNewName(inv.newName);
+        setDraft({
+          ...emptyDraft("MUTUAL_FUND"),
+          name: inv.newName,
+          scheme: inv.newSchemeCode ? { code: inv.newSchemeCode, name: inv.newName } : null,
+        });
         // A fund held in a brokerage is bought from its wallet (fixed below);
         // otherwise the bank debit for the same money says which account paid.
         const wallets = new Set(v.funding.accounts.filter((x) => x.kind === "BROKERAGE").map((x) => `account:${x.id}`));
@@ -264,6 +301,25 @@ export function AlertRecordForm({
       }
     },
     [request, purposeFor],
+  );
+
+  // The new-holding pickers search through the form's API, which works in
+  // Telegram too (the app's /api/market routes need an app session).
+  const searchFund = useCallback(
+    async (q: string): Promise<MfSearchResult[] | null> => {
+      const res = await request("GET", undefined, `?search=fund&q=${encodeURIComponent(q)}`);
+      const data: unknown = await res.json().catch(() => null);
+      return res.ok && Array.isArray(data) ? (data as MfSearchResult[]) : null;
+    },
+    [request],
+  );
+  const searchStock = useCallback(
+    async (q: string): Promise<SymbolSearchResult[]> => {
+      const res = await request("GET", undefined, `?search=stock&q=${encodeURIComponent(q)}`);
+      const data: unknown = await res.json().catch(() => null);
+      return res.ok && Array.isArray(data) ? (data as SymbolSearchResult[]) : [];
+    },
+    [request],
   );
 
   useEffect(() => {
@@ -285,12 +341,17 @@ export function AlertRecordForm({
             accounts: funding.accounts,
             cards: funding.cards,
             order: funding.order,
-            kinds: kind === "card" ? CARD_BILL_SOURCE_KINDS : kind === "invest" ? INVEST_SOURCE_KINDS : ALL_SOURCE_KINDS,
+            kinds:
+              kind === "card"
+                ? CARD_BILL_SOURCE_KINDS
+                : kind === "invest" && view?.record.invest
+                  ? INVEST_SOURCE_KINDS
+                  : ALL_SOURCE_KINDS,
             amount: amtNum,
             direction: isIncome ? "in" : "out",
           })
         : [],
-    [funding, kind, amtNum, isIncome],
+    [funding, kind, amtNum, isIncome, view],
   );
   const targetGroups = useMemo<NativeSelectGroup[]>(() => {
     if (!funding) return [];
@@ -341,15 +402,20 @@ export function AlertRecordForm({
 
   const a = view.alert;
   const inv = view.record.invest;
-  const held = inv?.holdings.find((h) => h.id === holdingId) ?? null;
+  const buy = view.record.buy;
+  const holdingRows = inv ? inv.holdings : (buy?.holdings ?? []);
+  const held = kind === "invest" ? (holdingRows.find((h) => h.id === holdingId) ?? null) : null;
   const wallets = funding.accounts.filter((x) => x.kind === "BROKERAGE");
-  const newWalletId = newWallet ?? (inv ? (usualWallet(inv.holdings) ?? "none") : "none");
-  // A fund held in a brokerage — or a new one put in one — is bought from
-  // that wallet and nowhere else.
-  const lockedWallet =
-    kind === "invest"
-      ? (held?.wallet?.id ?? (holdingId === "new" && newWalletId !== "none" ? newWalletId : null))
-      : null;
+  const newWalletId = draft.walletId ?? defaultWallet(draft.kind, holdingRows, wallets);
+  // The brokerage wallet the holding is kept in — or a new one is put in.
+  const holdingWallet =
+    kind === "invest" ? (held?.wallet?.id ?? (holdingId === "new" && newWalletId !== "none" ? newWalletId : null)) : null;
+  // A Coin allotment for a fund in a wallet is bought from that wallet and
+  // nowhere else; a bank debit bought into one tops the wallet up first.
+  const lockedWallet = inv ? holdingWallet : null;
+  const buyWallet = inv ? null : holdingWallet;
+  const holdingKind = (holdingId === "new" ? draft.kind : held?.kind) ?? null;
+  const isStock = holdingKind === "STOCK";
   const payKey = lockedWallet ? `account:${lockedWallet}` : source;
   const own = fundsOf(payKey, funding);
   const pair = view.record.pair;
@@ -365,16 +431,23 @@ export function AlertRecordForm({
   const bankPair = kind === "invest" ? (inv?.bankPair ?? null) : null;
   const topUpFrom = lockedWallet && bankPair?.accountKey?.startsWith("account:") ? bankPair.accountKey : null;
   const topUp = topUpFrom && closeBank ? { from: fundsOf(topUpFrom, funding), amount: bankPair!.amount } : null;
-  const holdingOptions: NativeSelectOption[] = inv
-    ? [
-        ...inv.holdings.map((h) => ({
-          value: h.id,
-          label: h.name,
-          hint: `${h.units.toLocaleString("en-IN", { maximumFractionDigits: 3 })} units${h.wallet ? ` · ${h.wallet.name}` : ""}`,
-        })),
-        { value: "new", label: "＋ New holding", hint: "added with this purchase" },
-      ]
-    : [];
+  const holdingOptions: NativeSelectOption[] = [
+    ...holdingRows.map((h) => ({
+      value: h.id,
+      label: h.name,
+      hint: `${inv ? "" : h.kind === "STOCK" ? "stock · " : h.kind === "SIP" ? "SIP · " : "fund · "}${h.units.toLocaleString("en-IN", {
+        maximumFractionDigits: 3,
+      })} ${h.kind === "STOCK" ? "shares" : "units"}${h.wallet ? ` · ${h.wallet.name}` : ""}`,
+    })),
+    { value: "new", label: "＋ New holding", hint: "added with this purchase" },
+  ];
+  // Bought from a wallet, the buy costs what it cost; the rest of the top-up stays there.
+  const costDefault = Number(units) > 0 && Number(nav) > 0 ? round2(Number(units) * Number(nav)) : amtNum;
+  const costNum = cost === "" ? costDefault : Number(cost) || 0;
+  const buyWalletFunds = buyWallet ? fundsOf(`account:${buyWallet}`, funding) : null;
+  const sipNote = `${money(inv || !buyWallet ? amtNum : costNum)} a month, next due ${
+    date ? dayLabel(monthOn(date)) : "a month on"
+  } — reminders on the Reminders page${inv ? ", cleared by the next allotments" : ""}.`;
 
   // The side money leaves from, and whether it holds enough (a wallet with
   // the top-up going in first).
@@ -393,7 +466,13 @@ export function AlertRecordForm({
     topUp?.from && topUp.from.available != null && topUp.amount > topUp.from.available + 0.005
       ? `${topUp.from.label} has ${money(topUp.from.available)} — not enough for the ${money(topUp.amount)} top-up. Record the money that came into it first.`
       : null;
-  const short = payShort ?? topUpShort;
+  const buyShort =
+    buyWalletFunds && buyWalletFunds.available != null && costNum > buyWalletFunds.available + amtNum + 0.005
+      ? `${buyWalletFunds.label} has ${money(buyWalletFunds.available)} — with this ${money(amtNum)} that's ${money(
+          round2(buyWalletFunds.available + amtNum),
+        )}, short of the ${money(costNum)} it cost.`
+      : null;
+  const short = payShort ?? topUpShort ?? buyShort;
 
   // A vehicle expense picks its vehicle, as the transaction dialog does.
   const selectedCategory = view.categories.find((c) => c.id === categoryId);
@@ -429,6 +508,7 @@ export function AlertRecordForm({
         ...(view.record.canCardPay && view.record.cards.length
           ? [{ key: "card" as Kind, label: "Card bill payment", hint: "Pays a credit card's statement" }]
           : []),
+        ...(buy && !isIncome ? [{ key: "invest" as Kind, label: "Investment", hint: "Stocks or funds bought" }] : []),
       ];
 
   async function submit(action: "record" | "skip") {
@@ -449,9 +529,15 @@ export function AlertRecordForm({
         if (needsLeftover && !leftoverKind) return setError(`Say what the extra ${money(settleLeftover)} is.`);
       }
       if (kind === "invest") {
-        if (!holdingId) return setError("Pick the fund this went into.");
-        if (holdingId === "new" && newName.trim().length < 2) return setError("Name the new holding.");
-        if (!(Number(units) > 0) || !(Number(nav) > 0)) return setError("Enter the units and the NAV.");
+        if (!holdingId) return setError(inv ? "Pick the fund this went into." : "Pick the holding, or add a new one.");
+        if (holdingId === "new") {
+          const problem = draftProblem(draft);
+          if (problem) return setError(problem);
+        }
+        if (!(Number(units) > 0) || !(Number(nav) > 0)) {
+          return setError(isStock ? "Enter the shares and the price." : "Enter the units and the NAV.");
+        }
+        if (buyWallet && !(costNum > 0)) return setError("Enter what the purchase cost.");
       }
       if (short) return setError(short);
     }
@@ -492,8 +578,18 @@ export function AlertRecordForm({
                 ? {
                     investmentId: holdingId,
                     ...(holdingId === "new"
-                      ? { newHolding: { name: newName.trim(), walletId: newWalletId === "none" ? null : newWalletId, sip: newSip } }
+                      ? {
+                          newHolding: {
+                            kind: draft.kind,
+                            name: draft.name.trim(),
+                            walletId: newWalletId === "none" ? null : newWalletId,
+                            schemeCode: draftSchemeCode(draft),
+                            symbol: draft.kind === "STOCK" ? draft.symbol : null,
+                            exchange: draft.kind === "STOCK" ? draft.exchange : null,
+                          },
+                        }
                       : {}),
+                    ...(buyWallet ? { cost: costNum } : {}),
                     units: Number(units),
                     price: Number(nav),
                     ...(bankPair && closeBank && (!lockedWallet || topUpFrom) ? { closePairId: bankPair.id } : {}),
@@ -609,7 +705,7 @@ export function AlertRecordForm({
   return (
     <div className="mx-auto w-full max-w-md space-y-4 p-4 pb-8">
       {showTitle && (
-        <h1 className="text-lg font-semibold">{inv ? "Record a purchase" : isIncome ? "Record income" : "Record expense"}</h1>
+        <h1 className="text-lg font-semibold">{inv || kind === "invest" ? "Record a purchase" : isIncome ? "Record income" : "Record expense"}</h1>
       )}
       {head}
 
@@ -673,11 +769,17 @@ export function AlertRecordForm({
         )}
       </fieldset>
 
-      {kind === "invest" && inv && (
+      {kind === "invest" && (inv || buy) && (
         <div className="space-y-3 rounded-xl border bg-muted/30 p-3">
           <div className="text-[11px] text-muted-foreground">
-            Coin allotment{inv.folio ? ` · folio ${inv.folio}` : ""} · {money(inv.invested)} into units
-            {inv.stampDuty ? ` + ${money(inv.stampDuty)} stamp duty` : ""}
+            {inv ? (
+              <>
+                Coin allotment{inv.folio ? ` · folio ${inv.folio}` : ""} · {money(inv.invested)} into units
+                {inv.stampDuty ? ` + ${money(inv.stampDuty)} stamp duty` : ""}
+              </>
+            ) : (
+              "A stock or fund bought with this money — as the Invest tab on the Transactions page records it."
+            )}
           </div>
           <div className="block">
             <span className="text-xs font-medium">Holding</span>
@@ -686,54 +788,25 @@ export function AlertRecordForm({
                 value={holdingId}
                 onChange={setHoldingId}
                 options={holdingOptions}
-                placeholder="Pick the fund"
+                placeholder={inv ? "Pick the fund" : "Pick the stock or fund"}
                 searchable
                 searchPlaceholder="Search holdings…"
               />
             </div>
             {holdingId === "new" ? (
-              <div className="mt-2 space-y-3 rounded-lg border bg-background p-3">
-                <label className="block">
-                  <span className="text-xs font-medium">New holding&apos;s name</span>
-                  <Input value={newName} onChange={(e) => setNewName(e.target.value)} maxLength={120} />
-                  <span className="mt-1 block text-[11px] text-muted-foreground">
-                    Valued at AMFI&apos;s latest NAV for this fund. It becomes a mutual fund holding on the Investments page.
-                  </span>
-                </label>
-                {wallets.length > 0 && (
-                  <div className="block">
-                    <span className="text-xs font-medium">Held in</span>
-                    <div className="mt-1">
-                      <NativeSelect
-                        value={newWalletId}
-                        onChange={setNewWallet}
-                        options={[
-                          { value: "none", label: "Not in a brokerage", hint: "paid from a bank account" },
-                          ...wallets.map((w) => ({ value: w.id, label: w.name, hint: formatINR(w.balance) })),
-                        ]}
-                      />
-                    </div>
-                  </div>
-                )}
-                <label className="flex items-start gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 h-4 w-4 accent-[var(--primary)]"
-                    checked={newSip}
-                    onChange={(e) => setNewSip(e.target.checked)}
-                  />
-                  <span>
-                    <b>It&apos;s a monthly SIP</b>
-                    <span className="block text-[11px] text-muted-foreground">
-                      {money(amtNum)} a month, next due {date ? dayLabel(monthOn(date)) : "a month on"} — reminders on the
-                      Reminders page, cleared by the next allotments.
-                    </span>
-                  </span>
-                </label>
-              </div>
+              <NewHoldingPanel
+                kinds={inv ? ["MUTUAL_FUND", "SIP"] : ["STOCK", "MUTUAL_FUND", "SIP"]}
+                draft={draft}
+                onChange={setDraft}
+                wallets={wallets.map((w) => ({ id: w.id, name: w.name, balance: w.balance }))}
+                walletId={newWalletId}
+                sipNote={sipNote}
+                searchFund={searchFund}
+                searchStock={searchStock}
+              />
             ) : (
               <>
-                {holdingId && holdingId === inv.suggestedHolding && inv.reminderDue && (
+                {inv && holdingId && holdingId === inv.suggestedHolding && inv.reminderDue && (
                   <span className="mt-1 block text-[11px] text-muted-foreground">
                     Clears the SIP instalment due {dayLabel(inv.reminderDue)}.
                   </span>
@@ -746,14 +819,28 @@ export function AlertRecordForm({
           </div>
           <div className="grid grid-cols-2 gap-3">
             <label className="block">
-              <span className="text-xs font-medium">Units</span>
-              <Input inputMode="decimal" value={units} onChange={(e) => setUnits(e.target.value)} />
+              <span className="text-xs font-medium">{isStock ? "Shares" : "Units"}</span>
+              <Input inputMode="decimal" value={units} onChange={(e) => setUnits(e.target.value)} placeholder={isStock ? "e.g. 2" : "e.g. 48.477"} />
             </label>
             <label className="block">
-              <span className="text-xs font-medium">NAV (₹)</span>
-              <Input inputMode="decimal" value={nav} onChange={(e) => setNav(e.target.value)} />
+              <span className="text-xs font-medium">{isStock ? "Price per share (₹)" : "NAV (₹)"}</span>
+              <Input inputMode="decimal" value={nav} onChange={(e) => setNav(e.target.value)} placeholder={isStock ? "e.g. 1,402.50" : "e.g. 10.31"} />
             </label>
           </div>
+          {buyWallet && (
+            <div className="space-y-1">
+              <label className="block">
+                <span className="text-xs font-medium">Cost incl. charges (₹)</span>
+                <AmountInput value={cost === "" ? (costDefault ? String(costDefault) : "") : cost} onChange={setCost} placeholder="0" />
+              </label>
+              <span className="block text-[11px] text-muted-foreground">
+                Held in {buyWalletFunds?.label ?? "a brokerage wallet"}: this {money(amtNum)} is recorded as the top-up into it
+                {own ? ` from ${own.label}` : ""}, and the buy comes out of the wallet
+                {costNum > 0 && costNum + 0.005 < amtNum ? ` — ${money(round2(amtNum - costNum))} stays there` : ""}.
+              </span>
+              {buyShort && <span className="block text-[11px] text-destructive">{buyShort}</span>}
+            </div>
+          )}
         </div>
       )}
 

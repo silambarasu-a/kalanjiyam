@@ -20,6 +20,18 @@ interface Props {
   required?: boolean;
   placeholder?: string;
   autoFocus?: boolean;
+  /**
+   * How to search — the app's /api/market/mf-search by default. Callers
+   * without an app session (the Telegram Mini App) pass their own; null
+   * means the list couldn't be loaded.
+   */
+  search?: (q: string) => Promise<MfSearchResult[] | null>;
+}
+
+async function searchApp(q: string): Promise<MfSearchResult[] | null> {
+  const res = await fetch(`/api/market/mf-search?q=${encodeURIComponent(q)}`);
+  const data = (await res.json()) as MfSearchResult[] | { error: string };
+  return Array.isArray(data) ? data : null;
 }
 
 /**
@@ -37,6 +49,7 @@ export function MfSearch({
   required,
   placeholder,
   autoFocus,
+  search = searchApp,
 }: Props) {
   const [results, setResults] = useState<MfSearchResult[]>([]);
   const [open, setOpen] = useState(false);
@@ -109,11 +122,10 @@ export function MfSearch({
     debounceRef.current = setTimeout(async () => {
       setLoading(true);
       try {
-        const res = await fetch(`/api/market/mf-search?q=${encodeURIComponent(q)}`);
-        const data = (await res.json()) as MfSearchResult[] | { error: string };
+        const data = await search(q);
         if (seq !== seqRef.current) return;
-        setResults(Array.isArray(data) ? data : []);
-        setFailed(!Array.isArray(data));
+        setResults(data ?? []);
+        setFailed(data == null);
         setSearched(true);
       } catch {
         if (seq === seqRef.current) {
