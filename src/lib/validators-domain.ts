@@ -330,7 +330,20 @@ export const transferCreateSchema = z
       })
       .optional()
       .nullable(),
+    /**
+     * Card bill payments only: reward points or app cashback used to pay
+     * part of the bill. `amount` stays what left the paying account; the
+     * card is credited `amount + rewardAmount`.
+     */
+    rewardAmount: z.number().nonnegative().max(1e9).optional().nullable(),
   })
+  .refine(
+    (d) => !d.rewardAmount || (!!d.fromAccountId && !!d.toAccountId),
+    {
+      message: "Points or cashback only go with a credit card bill paid from one of your accounts",
+      path: ["rewardAmount"],
+    },
+  )
   .refine(
     (d) => !d.expectBack || (!!d.fromAccountId && !!d.toContactId),
     {

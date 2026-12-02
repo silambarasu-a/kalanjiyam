@@ -1,7 +1,11 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
-import { untaggedPaymentsToCard } from "@/lib/card-statement-service";
+import {
+  PAYMENT_CLEARED_SELECT,
+  sumCleared,
+  untaggedPaymentsToCard,
+} from "@/lib/card-statement-service";
 import { FARM_REMINDER_KINDS } from "@/lib/farm-reminders";
 
 function err(e: unknown) {
@@ -124,7 +128,7 @@ export async function GET(request: Request) {
           account: {
             select: { id: true, name: true, linkedCard: { select: { id: true } } },
           },
-          payments: { select: { amount: true } },
+          payments: { select: PAYMENT_CLEARED_SELECT },
         },
       }),
       // Manual-override path for CARD accounts that have a billing cycle
@@ -252,7 +256,7 @@ export async function GET(request: Request) {
     // manual override for a future bill.
     const accountsWithStatement = new Set<string>();
     for (const s of statements) {
-      const paid = s.payments.reduce((a, p) => a + Number(p.amount), 0);
+      const paid = sumCleared(s.payments);
       const total = Number(s.totalDue);
       const outstanding = Math.max(0, total - paid);
       if (outstanding === 0) continue;

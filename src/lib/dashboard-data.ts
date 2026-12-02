@@ -1,6 +1,11 @@
 import { prisma } from "@/lib/prisma";
 import { computeAccountBalance } from "@/lib/account-balance";
-import { untaggedPaymentsToCard } from "@/lib/card-statement-service";
+import {
+  PAYMENT_CLEARED_SELECT,
+  paymentCleared,
+  sumCleared,
+  untaggedPaymentsToCard,
+} from "@/lib/card-statement-service";
 import { counterpartyName } from "@/lib/loan-direction";
 import { interestExpectedSince } from "@/lib/hand-loan-interest";
 import { isDepositKind, valueHolding } from "@/lib/investment-valuation";
@@ -653,7 +658,7 @@ export async function getDashboardCashflow(args: {
             linkedCard: { select: { id: true } },
           },
         },
-        payments: { select: { amount: true } },
+        payments: { select: PAYMENT_CLEARED_SELECT },
       },
     }),
     prisma.cardStatement.findMany({
@@ -674,7 +679,7 @@ export async function getDashboardCashflow(args: {
             linkedCard: { select: { id: true } },
           },
         },
-        payments: { select: { amount: true, date: true } },
+        payments: { select: { ...PAYMENT_CLEARED_SELECT, date: true } },
       },
     }),
     prisma.transfer.findMany({
@@ -689,6 +694,7 @@ export async function getDashboardCashflow(args: {
       select: {
         id: true,
         amount: true,
+        rewardAmount: true,
         date: true,
         toAccount: {
           select: {
@@ -831,11 +837,11 @@ export async function getDashboardCashflow(args: {
   for (const s of cardStatementsTouchedThisMonth) {
     const paidThisMonth = s.payments
       .filter((p) => p.date >= monthStart && p.date < nextMonthBegin)
-      .reduce((acc, p) => acc + Number(p.amount), 0);
+      .reduce((acc, p) => acc + paymentCleared(p), 0);
     cardPaidThisMonth += paidThisMonth;
   }
   for (const t of untaggedCardPaymentsThisMonth) {
-    cardPaidThisMonth += Number(t.amount);
+    cardPaidThisMonth += paymentCleared(t);
   }
   const loanPaidThisMonth = loanPaymentsThisMonth.reduce(
     (acc, t) => acc + Number(t.amount),
@@ -989,7 +995,7 @@ export async function getDashboardCashflow(args: {
   }
   const cardAccountsWithStatement = new Set<string>();
   for (const s of upcomingCardBills) {
-    const paid = s.payments.reduce((acc, p) => acc + Number(p.amount), 0);
+    const paid = sumCleared(s.payments);
     const total = Number(s.totalDue);
     const outstanding = Math.max(0, total - paid);
     if (outstanding === 0) continue;
@@ -1132,10 +1138,7 @@ export async function getDashboardCashflow(args: {
     const paymentsThisMonth = s.payments.filter(
       (p) => p.date >= monthStart && p.date < nextMonthBegin,
     );
-    const paidAmount = paymentsThisMonth.reduce(
-      (a, p) => a + Number(p.amount),
-      0,
-    );
+    const paidAmount = sumCleared(paymentsThisMonth);
     if (paidAmount === 0) continue;
     const latestPaymentDate = paymentsThisMonth.reduce(
       (latest: Date, p) => (p.date > latest ? p.date : latest),
@@ -1161,7 +1164,7 @@ export async function getDashboardCashflow(args: {
       source: "CARD_STATEMENT",
       kind: "CARD PAYMENT",
       label: t.toAccount?.name ?? "Card",
-      amount: Number(t.amount),
+      amount: paymentCleared(t),
       paidAt: t.date.toISOString(),
       href: cardId ? `/cards/${cardId}` : "/cards",
     });

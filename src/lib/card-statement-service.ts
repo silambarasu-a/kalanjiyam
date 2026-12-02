@@ -31,6 +31,8 @@ const ONE_DAY_MS = 24 * 60 * 60 * 1000;
  * EXPENSE plus INVESTMENT BUY (e.g. a gold purchase swiped on the card both
  * grows the card outstanding), minus INCOME (refunds back to the card).
  * Bill-payment transfers are excluded — they're tracked via Transfer.statementId.
+ * So is the points / cashback credit booked with a payment: it pays the
+ * bill that payment was for, not the cycle it happens to be dated in.
  */
 export async function computeStatementTotalDue(
   accountId: string,
@@ -57,13 +59,36 @@ export async function computeStatementTotalDue(
       _sum: { amount: true },
     }),
     prisma.transaction.aggregate({
-      where: { ...periodFilter, type: "INCOME" as const, transferId: null },
+      where: {
+        ...periodFilter,
+        type: "INCOME" as const,
+        transferId: null,
+        rewardCreditFor: { is: null },
+      },
       _sum: { amount: true },
     }),
   ]);
   const expense = Number(expenseAgg._sum.amount ?? 0);
   const income = Number(incomeAgg._sum.amount ?? 0);
   return Math.max(0, expense - income);
+}
+
+/** The fields of a bill payment (a transfer into a card) that say what it cleared. */
+export const PAYMENT_CLEARED_SELECT = { amount: true, rewardAmount: true } as const;
+
+type Money = Prisma.Decimal | number | string;
+
+/**
+ * What one bill payment cleared on the card: the money sent plus any
+ * points / cashback used with it.
+ */
+export function paymentCleared(p: { amount: Money; rewardAmount?: Money | null }): number {
+  return Number(p.amount) + Number(p.rewardAmount ?? 0);
+}
+
+/** Sum of what a list of bill payments cleared. */
+export function sumCleared(payments: Array<{ amount: Money; rewardAmount?: Money | null }>): number {
+  return payments.reduce((s, p) => s + paymentCleared(p), 0);
 }
 
 function utcDay(year: number, month: number, day: number): Date {
@@ -660,8 +685,8 @@ export async function findStatementForPayment(
 }
 
 /**
- * Sum of transfers landing on a card account that aren't tagged to any
- * materialised statement. Used to net out partial payments against a
+ * What the transfers landing on a card account that aren't tagged to any
+ * materialised statement cleared (points / cashback used with them included). Used to net out partial payments against a
  * manual-override or computed-fallback bill — those paths can't rely on
  * `Transfer.statementId` because no `CardStatement` row exists yet.
  *
@@ -678,9 +703,9 @@ export async function untaggedPaymentsToCard(
       statementId: null,
       date: { lte: upToDate },
     },
-    _sum: { amount: true },
+    _sum: PAYMENT_CLEARED_SELECT,
   });
-  return Number(agg._sum.amount ?? 0);
+  return paymentCleared({ amount: agg._sum.amount ?? 0, rewardAmount: agg._sum.rewardAmount });
 }
 
 /**
@@ -697,7 +722,7 @@ export async function recomputeStatementPaidAt(statementId: string): Promise<voi
   const payments = await prisma.transfer.findMany({
     where: { statementId },
     orderBy: { date: "asc" },
-    select: { amount: true, date: true },
+    select: { ...PAYMENT_CLEARED_SELECT, date: true },
   });
   const totalDue = Number(stmt.totalDue);
   let cumulative = 0;
@@ -710,7 +735,7 @@ export async function recomputeStatementPaidAt(statementId: string): Promise<voi
     paidAt = stmt.closedAt ?? stmt.createdAt;
   } else {
     for (const p of payments) {
-      cumulative += Number(p.amount);
+      cumulative += paymentCleared(p);
       if (cumulative + 0.5 >= totalDue) {
         paidAt = p.date;
         break;
@@ -766,9 +791,9 @@ export async function unpaidTotalForCardAccount(
   for (const s of stmts) {
     const aggP = await prisma.transfer.aggregate({
       where: { statementId: s.id },
-      _sum: { amount: true },
+      _sum: PAYMENT_CLEARED_SELECT,
     });
-    paidPartial += Number(aggP._sum.amount ?? 0);
+    paidPartial += paymentCleared({ amount: aggP._sum.amount ?? 0, rewardAmount: aggP._sum.rewardAmount });
   }
   return Math.max(0, due - paidPartial);
 }

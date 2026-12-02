@@ -51,6 +51,15 @@ function err(e: unknown) {
   return NextResponse.json({ error: "Something went wrong" }, { status: 500 });
 }
 
+/** True when this row is the points / cashback credit owned by a card bill payment. */
+async function isPaymentRewardCredit(transactionId: string): Promise<boolean> {
+  const owner = await prisma.transfer.findUnique({
+    where: { rewardTransactionId: transactionId },
+    select: { id: true },
+  });
+  return !!owner;
+}
+
 /** True when this row is the GST expense owned by a currency conversion. */
 async function isConversionFee(transactionId: string): Promise<boolean> {
   const owner = await prisma.transfer.findUnique({
@@ -411,6 +420,15 @@ const body = await request.json();
     // Same for the GST expense of a currency conversion: the transfer
     // stores its CGST / SGST split, so changing this row alone would leave
     // the two disagreeing.
+    if (await isPaymentRewardCredit(t.id)) {
+      return NextResponse.json(
+        {
+          error:
+            "These are the points / cashback used on a card bill payment — delete that payment and record it again to change them.",
+        },
+        { status: 400 },
+      );
+    }
     if (await isConversionFee(t.id)) {
       return NextResponse.json(
         {
@@ -1062,6 +1080,15 @@ export async function DELETE(
     }
     // The GST expense of a currency conversion goes when its conversion
     // goes — on its own it would leave a transfer claiming GST nobody paid.
+    if (await isPaymentRewardCredit(loaded.transaction.id)) {
+      return NextResponse.json(
+        {
+          error:
+            "These are the points / cashback used on a card bill payment — delete that payment instead.",
+        },
+        { status: 400 },
+      );
+    }
     if (await isConversionFee(loaded.transaction.id)) {
       return NextResponse.json(
         {

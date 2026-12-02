@@ -956,6 +956,17 @@ model Transfer {
   // inside the same $transaction.
   feeTransactionId  String?        @unique
   feeTransaction    Transaction?   @relation("TransferConversionFee", fields: [feeTransactionId], references: [id], onDelete: SetNull)
+  // ── Points / cashback on a card bill payment ─────────────────────────
+  // Reward points or app cashback used to pay part of a credit card bill.
+  // `amount` stays what left the paying account; the card was credited
+  // `amount + rewardAmount`. The extra is booked as its own INCOME on the
+  // card's account (`rewardTransaction`, Cashback / Rewards) so balances,
+  // limits and income reports need nothing new, and statement math counts
+  // `amount + rewardAmount` as this payment. Like the conversion fee, the
+  // row is owned by the transfer — deleting the transfer deletes it.
+  rewardAmount        Decimal?     @db.Decimal(14, 2)
+  rewardTransactionId String?      @unique
+  rewardTransaction   Transaction? @relation("TransferRewardCredit", fields: [rewardTransactionId], references: [id], onDelete: SetNull)
   createdAt         DateTime       @default(now())
   updatedAt         DateTime       @updatedAt
 
@@ -1140,6 +1151,9 @@ model Transaction {
   // Set when this EXPENSE is the GST charged on a currency conversion.
   // It is owned by that transfer: edit / delete it there, not here.
   conversionFeeFor        Transfer?                @relation("TransferConversionFee")
+  // Set when this INCOME is the points / cashback used on a card bill
+  // payment. Owned by that transfer, like the conversion fee above.
+  rewardCreditFor         Transfer?                @relation("TransferRewardCredit")
   // The gold ornament this INCOME row is the sale proceeds of.
   goldOrnamentDisposal    GoldOrnament?            @relation("GoldOrnamentDisposal")
   // The bank alert email this row was recorded from, via Telegram.

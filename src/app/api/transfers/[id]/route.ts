@@ -75,6 +75,18 @@ export async function DELETE(
         });
         await tx.transaction.delete({ where: { id: transfer.feeTransactionId } });
       }
+      // Points / cashback used on a card bill: credited to the card along
+      // with this payment, so it goes with it (same reasoning as the GST).
+      if (transfer.rewardTransactionId) {
+        await archiveAttachmentsForOwner({
+          workspaceId: ctx.workspaceId,
+          ownerKind: "TRANSACTION_RECEIPT",
+          ownerId: transfer.rewardTransactionId,
+          userId: ctx.userId,
+          tx,
+        });
+        await tx.transaction.delete({ where: { id: transfer.rewardTransactionId } });
+      }
     });
     if (tagged) {
       await recomputeStatementPaidAt(tagged);

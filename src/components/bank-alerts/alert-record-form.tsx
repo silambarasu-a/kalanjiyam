@@ -226,6 +226,8 @@ export function AlertRecordForm({
   const [source, setSource] = useState("");
   const [other, setOther] = useState("");
   const [cardId, setCardId] = useState("");
+  /** Card payment: points / cashback that paid part of the bill on top of the debit. */
+  const [reward, setReward] = useState("");
   const [closePair, setClosePair] = useState(true);
   const [contactId, setContactId] = useState("");
   const [purpose, setPurpose] = useState<Purpose | "">("");
@@ -278,6 +280,7 @@ export function AlertRecordForm({
       setSource(v.alert.source ?? "");
       setOther(v.record.suggestedTarget ?? "");
       setCardId(v.record.cards.length === 1 ? v.record.cards[0].id : "");
+      setReward("");
       setContactId(v.record.suggestedContact ?? "");
       setPurpose(v.record.suggestedContact ? purposeFor(v, v.record.suggestedContact) : "");
       setCategoryId(v.prefill.categoryId ?? "");
@@ -328,6 +331,7 @@ export function AlertRecordForm({
   }, [load, alertId]);
 
   const amtNum = Number(amount) || 0;
+  const rewardNum = round2(Math.max(0, Number(reward) || 0));
   const isIncome = view?.alert.type === "INCOME";
   const shownSplits = splitMode === "equal" ? recalcEqual(splits, amtNum) : splits;
   const funding = view?.funding;
@@ -570,7 +574,7 @@ export function AlertRecordForm({
                   }
                 : { categoryId: null, splits: [] }),
               ...(kind === "transfer" ? { other, ...(pairFits && closePair ? { closePairId: pair!.id } : {}) } : {}),
-              ...(kind === "card" ? { cardId } : {}),
+              ...(kind === "card" ? { cardId, ...(rewardNum > 0 ? { reward: rewardNum } : {}) } : {}),
               ...(kind === "contact"
                 ? { contactId, purpose, ...(needsLeftover && leftoverKind ? { leftover: leftoverKind } : {}) }
                 : {}),
@@ -1038,15 +1042,33 @@ export function AlertRecordForm({
       )}
 
       {kind === "card" && (
-        <label className="block">
-          <span className="text-xs font-medium">Card paid</span>
-          <div className="mt-1">
-            <NativeSelect value={cardId} onChange={setCardId} options={cardOptions} placeholder="Pick the credit card" />
-          </div>
-          <span className="mt-1 block text-[11px] text-muted-foreground">
-            Pays the card&apos;s oldest unpaid statement, as paying from the card&apos;s page does.
-          </span>
-        </label>
+        <>
+          <label className="block">
+            <span className="text-xs font-medium">Card paid</span>
+            <div className="mt-1">
+              <NativeSelect value={cardId} onChange={setCardId} options={cardOptions} placeholder="Pick the credit card" />
+            </div>
+            <span className="mt-1 block text-[11px] text-muted-foreground">
+              Pays the card&apos;s oldest unpaid statement, as paying from the card&apos;s page does.
+            </span>
+          </label>
+          <label className="block">
+            <span className="text-xs font-medium">Points / cashback used (₹)</span>
+            <AmountInput value={reward} onChange={setReward} placeholder="0 — optional" />
+            <span className="mt-1 block text-[11px] text-muted-foreground">
+              {rewardNum > 0 && amtNum > 0 ? (
+                <>
+                  Clears{" "}
+                  <span className="font-medium text-foreground">{money(round2(amtNum + rewardNum))}</span> on the card —{" "}
+                  {money(amtNum)} from the bank + {money(rewardNum)} points / cashback, recorded as Cashback / Rewards
+                  income on the card.
+                </>
+              ) : (
+                "Reward points or app cashback that paid part of this bill, on top of what the bank debited."
+              )}
+            </span>
+          </label>
+        </>
       )}
 
       {kind === "expense" && (

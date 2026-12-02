@@ -1352,6 +1352,11 @@ export type FormSubmit =
       other?: string;
       /** Card payment: the credit card paid. */
       cardId?: string;
+      /**
+       * Card payment: points / cashback that paid part of the bill. The
+       * bank's debit stays the alert's amount; the card is credited both.
+       */
+      reward?: number;
       /** The paired alert on the other side, closed with this one. */
       closePairId?: string;
       /** Edited in the form; the alert's own amount and date when left out. */
@@ -2045,12 +2050,14 @@ async function recordTransfer(
     pairId = p!.id;
   }
 
+  const reward = body.kind === "card" ? round2(body.reward ?? 0) : 0;
   const parsed = transferCreateSchema.safeParse({
     fromAccountId: debit ? own : other,
     toAccountId: debit ? other : own,
     amount: prep.amount,
     date: (date ?? alertDate(alert)).toISOString().slice(0, 10),
     notes: body.description.trim() || defaultNote,
+    ...(reward > 0 ? { rewardAmount: reward } : {}),
   });
   if (!parsed.success) throw new FormError(parsed.error.issues[0]?.message ?? "That transfer isn't valid.");
 
@@ -2096,7 +2103,9 @@ async function recordTransfer(
   for (const id of [alert.id, pairId]) {
     if (id) await pushAlert(id).catch((e) => console.warn("[bank-alerts] refresh failed", e));
   }
-  const message = `Recorded as a ${what}${pairId ? " · both alerts closed" : ""}`;
+  const message = `Recorded as a ${what}${reward > 0 ? ` · ${inr(reward)} from points / cashback` : ""}${
+    pairId ? " · both alerts closed" : ""
+  }`;
   if (conn.telegramChatId) {
     await tg
       .sendMessage(conn.telegramChatId, `✅ ${esc(message)} · ${inr(prep.amount)}`, {

@@ -7,6 +7,9 @@ import { computeAccountBalance } from "@/lib/account-balance";
 import { computeAccountAvailableLimit } from "@/lib/card-available-limit";
 import {
   materializeStatementsFor,
+  PAYMENT_CLEARED_SELECT,
+  paymentCleared,
+  sumCleared,
   untaggedPaymentsToCard,
 } from "@/lib/card-statement-service";
 import { formatINR, formatDate } from "@/lib/utils";
@@ -137,7 +140,7 @@ export default async function CardDetailPage({
             id: true,
             dueDate: true,
             totalDue: true,
-            payments: { select: { amount: true } },
+            payments: { select: PAYMENT_CLEARED_SELECT },
           },
         })
       : null;
@@ -174,10 +177,7 @@ export default async function CardDetailPage({
   } else if (upcomingStatement) {
     paymentDueBy = upcomingStatement.dueDate;
     const total = Number(upcomingStatement.totalDue);
-    const paid = upcomingStatement.payments.reduce(
-      (s, p) => s + Number(p.amount),
-      0,
-    );
+    const paid = sumCleared(upcomingStatement.payments);
     billTotal = total;
     billPaidSoFar = Math.min(total, paid);
     amountDueNow = Math.max(0, total - paid);
@@ -230,7 +230,13 @@ export default async function CardDetailPage({
       ? await prisma.transfer.findFirst({
           where: { toAccountId: card.accountId, workspaceId: card.workspaceId },
           orderBy: { date: "desc" },
-          select: { id: true, amount: true, date: true, fromAccount: { select: { name: true } } },
+          select: {
+            id: true,
+            amount: true,
+            rewardAmount: true,
+            date: true,
+            fromAccount: { select: { name: true } },
+          },
         })
       : null;
 
@@ -279,6 +285,7 @@ export default async function CardDetailPage({
               select: {
                 id: true,
                 amount: true,
+                rewardAmount: true,
                 date: true,
                 fromAccount: { select: { id: true, name: true } },
                 fromContact: { select: { id: true, name: true } },
@@ -355,6 +362,7 @@ export default async function CardDetailPage({
           amount: true,
           description: true,
           date: true,
+          rewardCreditFor: { select: { id: true } },
           category: {
             select: {
               name: true,
@@ -373,7 +381,9 @@ export default async function CardDetailPage({
     if (t.type === "INVESTMENT" && t.investmentAction === "BUY") {
       return s + Number(t.amount);
     }
-    if (t.type === "INCOME") return s - Number(t.amount);
+    // Points / cashback used on a bill payment cleared that bill — it isn't
+    // a refund against what was spent in this cycle.
+    if (t.type === "INCOME" && !t.rewardCreditFor) return s - Number(t.amount);
     return s;
   }, 0);
 
@@ -474,7 +484,7 @@ export default async function CardDetailPage({
   const fallbackStatement = (() => {
     for (const s of statements) {
       if (s.paidAt) continue;
-      const paid = s.payments.reduce((sum, p) => sum + Number(p.amount), 0);
+      const paid = sumCleared(s.payments);
       const remaining = Math.max(0, Number(s.totalDue) - paid);
       if (remaining > 0) {
         return {
@@ -673,11 +683,15 @@ export default async function CardDetailPage({
             />
             <DueStat
               label="Last paid"
-              value={lastPayment ? formatINR(Number(lastPayment.amount)) : "—"}
+              value={lastPayment ? formatINR(paymentCleared(lastPayment)) : "—"}
               hint={
                 lastPayment
                   ? `${formatDate(lastPayment.date)}${
                       lastPayment.fromAccount?.name ? ` · from ${lastPayment.fromAccount.name}` : ""
+                    }${
+                      Number(lastPayment.rewardAmount ?? 0) > 0
+                        ? ` · incl. ${formatINR(Number(lastPayment.rewardAmount))} points / cashback`
+                        : ""
                     }`
                   : "No payments recorded"
               }
@@ -709,10 +723,7 @@ export default async function CardDetailPage({
           <ul className="divide-y">
             {statements.map((s) => {
               const totalDue = Number(s.totalDue);
-              const paidSoFar = s.payments.reduce(
-                (sum, p) => sum + Number(p.amount),
-                0,
-              );
+              const paidSoFar = sumCleared(s.payments);
               const remaining = Math.max(0, totalDue - paidSoFar);
               const isPaid = s.paidAt != null;
               return (
@@ -808,8 +819,14 @@ export default async function CardDetailPage({
                               "—"}
                             {p.notes ? ` · ${p.notes}` : ""}
                           </span>
-                          <span className="tabular-nums">
-                            {formatINR(Number(p.amount))}
+                          <span className="tabular-nums text-right">
+                            {formatINR(paymentCleared(p))}
+                            {Number(p.rewardAmount ?? 0) > 0 && (
+                              <span className="block text-[11px] text-muted-foreground">
+                                {formatINR(Number(p.amount))} paid +{" "}
+                                {formatINR(Number(p.rewardAmount))} points / cashback
+                              </span>
+                            )}
                           </span>
                         </li>
                       ))}

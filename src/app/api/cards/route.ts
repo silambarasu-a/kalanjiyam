@@ -11,7 +11,11 @@ import { auth } from "@/lib/auth";
 import { cardCreateSchema } from "@/lib/validators-domain";
 import { computeAvailableLimitForPool } from "@/lib/card-available-limit";
 import { computeAccountBalance } from "@/lib/account-balance";
-import { untaggedPaymentsToCard } from "@/lib/card-statement-service";
+import {
+  PAYMENT_CLEARED_SELECT,
+  sumCleared,
+  untaggedPaymentsToCard,
+} from "@/lib/card-statement-service";
 
 function error(err: unknown) {
   if (err instanceof WorkspaceAccessError) {
@@ -136,14 +140,11 @@ export async function GET() {
             select: {
               totalDue: true,
               dueDate: true,
-              payments: { select: { amount: true } },
+              payments: { select: PAYMENT_CLEARED_SELECT },
             },
           });
           if (!unpaid) return null;
-          const paid = unpaid.payments.reduce(
-            (s, p) => s + Number(p.amount),
-            0,
-          );
+          const paid = sumCleared(unpaid.payments);
           const outstanding = Math.max(0, Number(unpaid.totalDue) - paid);
           if (outstanding === 0) return null;
           return { amount: outstanding, dueDate: unpaid.dueDate };

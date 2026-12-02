@@ -28,6 +28,8 @@ export const formSubmitSchema = z.discriminatedUnion("action", [
     price: z.number().finite().positive("Enter the NAV").max(1e9).optional(),
     other: z.string().regex(/^account:[0-9a-f-]{36}$/, "Pick the other account").optional(),
     cardId: z.string().uuid("Pick the credit card you paid").optional(),
+    /** Card payment: points / cashback that paid part of the bill on top of the bank's debit. */
+    reward: z.number().finite().nonnegative().max(1e9).optional(),
     closePairId: z.string().uuid().optional(),
     amount: z.number().finite().positive("Enter an amount more than ₹0").max(1e10).optional(),
     date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Pick a valid date").optional(),

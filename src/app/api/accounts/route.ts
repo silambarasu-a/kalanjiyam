@@ -11,7 +11,11 @@ import { auth } from "@/lib/auth";
 import { accountCreateSchema } from "@/lib/validators-domain";
 import { computeAccountBalance } from "@/lib/account-balance";
 import { computeAccountAvailableLimit } from "@/lib/card-available-limit";
-import { untaggedPaymentsToCard } from "@/lib/card-statement-service";
+import {
+  PAYMENT_CLEARED_SELECT,
+  sumCleared,
+  untaggedPaymentsToCard,
+} from "@/lib/card-statement-service";
 import { HOME_CURRENCY, isForeignCurrency } from "@/lib/brokerage";
 
 function error(err: unknown) {
@@ -71,11 +75,11 @@ export async function GET() {
             select: {
               totalDue: true,
               dueDate: true,
-              payments: { select: { amount: true } },
+              payments: { select: PAYMENT_CLEARED_SELECT },
             },
           });
           if (!unpaid) return null;
-          const paid = unpaid.payments.reduce((s, p) => s + Number(p.amount), 0);
+          const paid = sumCleared(unpaid.payments);
           const outstanding = Math.max(0, Number(unpaid.totalDue) - paid);
           if (outstanding === 0) return null;
           return { amount: outstanding, dueDate: unpaid.dueDate };

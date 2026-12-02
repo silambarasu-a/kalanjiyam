@@ -115,6 +115,9 @@ export async function GET(request: Request) {
                 cgst: Number(t.cgst ?? 0),
                 sgst: Number(t.sgst ?? 0),
               },
+        // Card bill payments: points / cashback that paid part of the bill
+        // on top of `amount` (credited to the card as income).
+        rewardAmount: t.rewardAmount == null ? null : Number(t.rewardAmount),
       })),
       pagination: { total: totalCount, offset, limit },
     });

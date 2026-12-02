@@ -2,7 +2,7 @@ import type { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { canAccessRecord } from "@/lib/permissions";
 import { transferCreateSchema } from "@/lib/validators-domain";
-import { TransactionType, type Prisma } from "@/generated/prisma/client";
+import { TransactionKind, TransactionType, type Prisma } from "@/generated/prisma/client";
 import { createContactTransfer } from "@/lib/contact-transfer";
 import {
   findStatementForPayment,
@@ -62,6 +62,7 @@ export async function createTransfer(
     oweBack,
     fx,
   } = input;
+  const reward = round2(input.rewardAmount ?? 0);
 
   // Resolve each side. The validator guarantees exactly one of (account,
   // member) is set on each side, and that at least one side is an account.
@@ -156,6 +157,18 @@ export async function createTransfer(
       fxAmount: conversion?.fxAmount ?? null,
     });
   }
+
+  // Points / cashback ride only on a card bill paid from an account: the
+  // card is credited for them, the paying account isn't charged.
+  if (reward > 0) {
+    if (!fromAccount || toAccount?.kind !== "CARD" || conversion) {
+      throw new TransferError(400, "Points or cashback only go with a credit card bill paid from one of your accounts");
+    }
+    if (fromAccount.kind === "CARD") {
+      throw new TransferError(400, "Pay a card bill from a bank account, wallet or cash");
+    }
+  }
+  const rewardCategoryId = reward > 0 ? await resolveRewardsCategoryId(ctx.workspaceId) : null;
 
   const conversionGst = conversion ? round2(conversion.cgst + conversion.sgst) : 0;
   const feeCategoryId = conversionGst > 0 ? await resolveBankChargesCategoryId(ctx.workspaceId) : null;
@@ -290,6 +303,32 @@ export async function createTransfer(
           data: { feeTransactionId: fee.id },
         });
       }
+      // Points / cashback used on a card bill: the card is credited for
+      // them as INCOME (a benefit, under Cashback / Rewards), so the card's
+      // outstanding and available limit drop by the full amount cleared
+      // while the paying account only loses `amount`. Not a leg, for the
+      // same reason as the GST above; the transfer owns it, and statement
+      // math counts it through `rewardAmount` as part of this payment.
+      if (reward > 0) {
+        const credit = await tx.transaction.create({
+          data: {
+            workspaceId: ctx.workspaceId,
+            type: TransactionType.INCOME,
+            kind: TransactionKind.OTHER_INCOME,
+            amount: reward,
+            description: `Points / cashback used · ${notes || `${toAccount.name} bill payment`}`.slice(0, 200),
+            date,
+            categoryId: rewardCategoryId,
+            accountId: toAccount.id,
+            userId: ctx.userId,
+            createdByUserId: ctx.userId,
+          },
+        });
+        await tx.transfer.update({
+          where: { id: t.id },
+          data: { rewardAmount: reward, rewardTransactionId: credit.id },
+        });
+      }
       out = { id: t.id, fromLegId: fromLeg.id, toLegId: toLeg.id };
     }
     if (inTx) await inTx(tx, out);
@@ -299,4 +338,21 @@ export async function createTransfer(
     await recomputeStatementPaidAt(statementIdToTag);
   }
   return result;
+}
+
+/** The income category points / cashback credits go under — the workspace's own first. */
+async function resolveRewardsCategoryId(workspaceId: string): Promise<string | null> {
+  const row = await prisma.category.findFirst({
+    where: {
+      OR: [
+        { name: { equals: "Cashback / Rewards", mode: "insensitive" } },
+        { name: { contains: "cashback", mode: "insensitive" } },
+      ],
+      AND: [{ OR: [{ workspaceId }, { workspaceId: null }] }],
+      types: { has: "INCOME" },
+    },
+    orderBy: [{ workspaceId: { sort: "asc", nulls: "last" } }],
+    select: { id: true },
+  });
+  return row?.id ?? null;
 }

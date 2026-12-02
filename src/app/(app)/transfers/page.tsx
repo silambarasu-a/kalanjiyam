@@ -30,6 +30,8 @@ type Transfer = {
   fromContact: Member | null;
   toAccount: Account | null;
   toContact: Member | null;
+  /** Card bill payments: points / cashback used on top of `amount`. */
+  rewardAmount?: number | null;
 };
 
 
@@ -137,12 +139,26 @@ export default function TransfersPage() {
                 {t.notes ? ` · ${t.notes}` : ""}
               </div>
             </div>
-            <div className="font-semibold">{formatINR(t.amount)}</div>
+            <div className="text-right">
+              <div className="font-semibold">{formatINR(t.amount)}</div>
+              {(t.rewardAmount ?? 0) > 0 && (
+                <div className="text-[11px] text-muted-foreground">
+                  + {formatINR(t.rewardAmount!)} points / cashback
+                </div>
+              )}
+            </div>
             <Button
               variant="ghost"
               size="icon"
               onClick={async () => {
-                if (!confirm("Delete this transfer?")) return;
+                if (
+                  !confirm(
+                    (t.rewardAmount ?? 0) > 0
+                      ? `Delete this transfer? The ${formatINR(t.rewardAmount!)} points / cashback credited to the card with it goes too.`
+                      : "Delete this transfer?",
+                  )
+                )
+                  return;
                 const res = await fetch(`/api/transfers/${t.id}`, { method: "DELETE" });
                 if (!res.ok) {
                   const body = await res.json();
