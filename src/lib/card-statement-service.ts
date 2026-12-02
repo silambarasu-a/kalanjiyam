@@ -22,6 +22,7 @@
 import { prisma } from "@/lib/prisma";
 import { NotificationKind, Prisma } from "@/generated/prisma/client";
 import { createNotification } from "@/lib/notifications";
+import { computeAccountBalance } from "@/lib/account-balance";
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -796,6 +797,107 @@ export async function unpaidTotalForCardAccount(
     paidPartial += paymentCleared({ amount: aggP._sum.amount ?? 0, rewardAmount: aggP._sum.rewardAmount });
   }
   return Math.max(0, due - paidPartial);
+}
+
+/** The bill a credit card is being paid against right now. */
+export type CardBill = {
+  /** What's still to pay on it. */
+  due: number;
+  /** The bill's total — null when it is estimated from the balance. */
+  total: number | null;
+  /** Cleared against it so far (payments, and points / cashback used with them). */
+  paid: number;
+  dueDate: Date | null;
+};
+
+/**
+ * The bill a credit card's next payment goes against — what the card page
+ * shows as "amount due" — with a 3-tier fallback:
+ *   1. Account.nextBillDue + nextBillAmount — explicit manual override
+ *      captured at card onboarding (e.g. for an existing card whose first
+ *      cycle pre-dates the app), while some of it is still owed.
+ *   2. Oldest unpaid CardStatement — the auto-managed source of truth once
+ *      cycles start closing. Outstanding = totalDue − tagged payments.
+ *   3. Computed from balance + statementDate + gracePeriod when neither
+ *      exists yet (e.g. card just added with openingBalance, no
+ *      transactions, no statement materialised). Bill = current balance
+ *      minus charges since the most recent close.
+ * Null when none applies. Reads only — materialise statements first where
+ * freshness matters (the card page does; the daily cron covers the rest).
+ * `balance` is the card's outstanding when the caller already has it.
+ */
+export async function currentCardBill(
+  account: {
+    id: string;
+    statementDate: number | null;
+    gracePeriod: number | null;
+    nextBillDue: Date | null;
+    nextBillAmount: Prisma.Decimal | number | null;
+  },
+  balance?: number,
+  now: Date = new Date(),
+): Promise<CardBill | null> {
+  const manualDue = account.nextBillDue;
+  const manualAmount = account.nextBillAmount != null ? Number(account.nextBillAmount) : null;
+  if (manualDue && manualAmount != null) {
+    // Untagged transfers up to the manual due date pay toward the override —
+    // there's no CardStatement row to tag them against.
+    const paid = await untaggedPaymentsToCard(account.id, manualDue);
+    const remaining = Math.max(0, manualAmount - paid);
+    if (remaining > 0) {
+      return { due: remaining, total: manualAmount, paid: Math.min(manualAmount, paid), dueDate: manualDue };
+    }
+  }
+
+  const stmt = await prisma.cardStatement.findFirst({
+    where: { accountId: account.id, paidAt: null },
+    orderBy: { dueDate: "asc" },
+    select: { dueDate: true, totalDue: true, payments: { select: PAYMENT_CLEARED_SELECT } },
+  });
+  if (stmt) {
+    const total = Number(stmt.totalDue);
+    const paid = sumCleared(stmt.payments);
+    return { due: Math.max(0, total - paid), total, paid: Math.min(total, paid), dueDate: stmt.dueDate };
+  }
+
+  const sd = account.statementDate;
+  if (!sd) return null;
+  // Most recent close = sd of this month if today is past sd, otherwise sd
+  // of the previous month. Due = close + grace.
+  let closeY = now.getUTCFullYear();
+  let closeM = now.getUTCMonth();
+  if (now.getUTCDate() < sd) {
+    closeM -= 1;
+    if (closeM < 0) {
+      closeM = 11;
+      closeY -= 1;
+    }
+  }
+  const lastClose = utcDay(closeY, closeM, clampToMonth(closeY, closeM, sd));
+  const dueDate = new Date(lastClose.getTime() + (account.gracePeriod ?? 0) * ONE_DAY_MS);
+  // amount_due = balance_now − charges_after_last_close (payments after
+  // close cancel out algebraically). Mirror the card-balance "owed"
+  // definition: EXPENSE + INVESTMENT BUY — without INVESTMENT, a gold/jewel
+  // buy posted after close sits in the balance but isn't subtracted out,
+  // inflating the just-closed bill.
+  const owed = balance ?? (await computeAccountBalance(account.id)).balance;
+  const chargesAfterClose = await prisma.transaction.aggregate({
+    where: {
+      accountId: account.id,
+      date: { gt: lastClose },
+      OR: [
+        { type: "EXPENSE", transferId: null },
+        { type: "INVESTMENT", investmentAction: "BUY", transferId: null },
+      ],
+    },
+    _sum: { amount: true },
+  });
+  return {
+    due: Math.max(0, owed - Number(chargesAfterClose._sum.amount ?? 0)),
+    total: null,
+    paid: 0,
+    dueDate,
+  };
 }
 
 /** Re-export Prisma for migration/seed scripts that need the typed client. */

@@ -82,7 +82,16 @@ export type AlertFormView = {
   record: {
     defaultKind: Kind;
     suggestedTarget: string | null;
-    cards: Array<{ id: string; label: string; due: number }>;
+    /**
+     * Credit cards: `due` is everything owed on the card; `bill` the bill a
+     * payment goes against (the card page's amount due), when there is one.
+     */
+    cards: Array<{
+      id: string;
+      label: string;
+      due: number;
+      bill: { due: number; total: number | null; dueDate: string | null } | null;
+    }>;
     canCardPay: boolean;
     suggestedContact: string | null;
     pair: { id: string; amount: number; label: string; accountKey: string | null } | null;
@@ -167,6 +176,10 @@ function usualWallet(holdings: Array<{ wallet: { id: string } | null }>): string
   return best;
 }
 
+function shortDay(ymd: string) {
+  return new Date(`${ymd}T00:00:00Z`).toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "UTC" });
+}
+
 function dayLabel(ymd: string) {
   return new Date(`${ymd}T00:00:00Z`).toLocaleDateString("en-IN", {
     day: "numeric",
@@ -226,8 +239,11 @@ export function AlertRecordForm({
   const [source, setSource] = useState("");
   const [other, setOther] = useState("");
   const [cardId, setCardId] = useState("");
-  /** Card payment: points / cashback that paid part of the bill on top of the debit. */
-  const [reward, setReward] = useState("");
+  /**
+   * Card payment: points / cashback that paid part of the bill on top of the
+   * debit. null = the bill minus what the bank paid.
+   */
+  const [reward, setReward] = useState<string | null>(null);
   const [closePair, setClosePair] = useState(true);
   const [contactId, setContactId] = useState("");
   const [purpose, setPurpose] = useState<Purpose | "">("");
@@ -280,7 +296,7 @@ export function AlertRecordForm({
       setSource(v.alert.source ?? "");
       setOther(v.record.suggestedTarget ?? "");
       setCardId(v.record.cards.length === 1 ? v.record.cards[0].id : "");
-      setReward("");
+      setReward(null);
       setContactId(v.record.suggestedContact ?? "");
       setPurpose(v.record.suggestedContact ? purposeFor(v, v.record.suggestedContact) : "");
       setCategoryId(v.prefill.categoryId ?? "");
@@ -331,7 +347,6 @@ export function AlertRecordForm({
   }, [load, alertId]);
 
   const amtNum = Number(amount) || 0;
-  const rewardNum = round2(Math.max(0, Number(reward) || 0));
   const isIncome = view?.alert.type === "INCOME";
   const shownSplits = splitMode === "equal" ? recalcEqual(splits, amtNum) : splits;
   const funding = view?.funding;
@@ -385,7 +400,12 @@ export function AlertRecordForm({
       (view?.record.cards ?? []).map((c) => ({
         value: c.id,
         label: c.label,
-        hint: c.due > 0.005 ? `${formatINR(c.due)} due` : "nothing due",
+        hint:
+          c.bill && c.bill.due > 0.005
+            ? `bill ${formatINR(c.bill.due)}${c.bill.dueDate ? ` · due ${shortDay(c.bill.dueDate)}` : ""}`
+            : c.due > 0.005
+              ? `no bill due · ${formatINR(c.due)} unbilled`
+              : "nothing due",
       })),
     [view],
   );
@@ -405,6 +425,13 @@ export function AlertRecordForm({
   if (!view || !funding) return <p className="p-6 text-center text-sm text-muted-foreground">Loading…</p>;
 
   const a = view.alert;
+  // A card bill payment: the bill it goes against, and what of it the bank
+  // didn't pay — taken as points / cashback unless the user says otherwise.
+  const payCard = kind === "card" ? (view.record.cards.find((c) => c.id === cardId) ?? null) : null;
+  const bill = payCard?.bill && payCard.bill.due > 0.005 ? payCard.bill : null;
+  const billGap = bill && amtNum > 0 ? round2(Math.max(0, bill.due - amtNum)) : 0;
+  const rewardNum = reward === null ? billGap : round2(Math.max(0, Number(reward) || 0));
+  const cleared = round2(amtNum + rewardNum);
   const inv = view.record.invest;
   const buy = view.record.buy;
   const holdingRows = inv ? inv.holdings : (buy?.holdings ?? []);
@@ -1049,24 +1076,56 @@ export function AlertRecordForm({
               <NativeSelect value={cardId} onChange={setCardId} options={cardOptions} placeholder="Pick the credit card" />
             </div>
             <span className="mt-1 block text-[11px] text-muted-foreground">
-              Pays the card&apos;s oldest unpaid statement, as paying from the card&apos;s page does.
+              {bill ? (
+                <>
+                  Pays the <span className="font-medium text-foreground">{money(bill.due)}</span> bill
+                  {bill.dueDate ? ` due ${dayLabel(bill.dueDate)}` : ""}
+                  {bill.total != null && bill.total - bill.due > 0.005 ? ` (${money(round2(bill.total - bill.due))} of ${money(bill.total)} already paid)` : ""} — the
+                  card&apos;s oldest unpaid statement.
+                </>
+              ) : payCard ? (
+                "No bill due on this card right now — the payment counts toward the next one."
+              ) : (
+                "Pays the card's oldest unpaid statement, as paying from the card's page does."
+              )}
             </span>
           </label>
           <label className="block">
             <span className="text-xs font-medium">Points / cashback used (₹)</span>
-            <AmountInput value={reward} onChange={setReward} placeholder="0 — optional" />
+            <AmountInput
+              value={reward ?? (billGap > 0 ? String(billGap) : "")}
+              onChange={(v) => setReward(v)}
+              placeholder="0 — optional"
+            />
             <span className="mt-1 block text-[11px] text-muted-foreground">
-              {rewardNum > 0 && amtNum > 0 ? (
+              {reward === null && billGap > 0 && bill ? (
                 <>
-                  Clears{" "}
-                  <span className="font-medium text-foreground">{money(round2(amtNum + rewardNum))}</span> on the card —{" "}
+                  The bill is {money(bill.due)} and the bank paid {money(amtNum)}, so the{" "}
+                  <span className="font-medium text-foreground">{money(billGap)}</span> difference is taken as points /
+                  cashback (Cashback / Rewards income on the card). Paid only part of the bill? Set this to 0 and{" "}
+                  {money(billGap)} stays due.
+                </>
+              ) : rewardNum > 0 && amtNum > 0 ? (
+                <>
+                  Clears <span className="font-medium text-foreground">{money(cleared)}</span> on the card —{" "}
                   {money(amtNum)} from the bank + {money(rewardNum)} points / cashback, recorded as Cashback / Rewards
                   income on the card.
+                  {bill && bill.due - cleared > 0.005 ? ` ${money(round2(bill.due - cleared))} of the bill stays due.` : ""}
+                  {bill && cleared - bill.due > 0.005 ? ` That's ${money(round2(cleared - bill.due))} more than the bill.` : ""}
                 </>
               ) : (
                 "Reward points or app cashback that paid part of this bill, on top of what the bank debited."
               )}
             </span>
+            {reward !== null && billGap > 0 && rewardNum !== billGap && (
+              <button
+                type="button"
+                className="mt-1 text-[11px] font-medium text-primary underline-offset-2 hover:underline"
+                onClick={() => setReward(null)}
+              >
+                Use the difference ({money(billGap)})
+              </button>
+            )}
           </label>
         </>
       )}

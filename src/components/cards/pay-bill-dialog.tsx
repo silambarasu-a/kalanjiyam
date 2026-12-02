@@ -29,9 +29,9 @@ import { formatINR } from "@/lib/utils";
  * untaggedPaymentsToCard).
  *
  * Points / cashback: a payment app or the card's own rewards can pay part
- * of the bill. Then "Amount" is what the payment clears on the card, the
- * points cover part of it and the account pays the rest — the transfer
- * carries what left the account plus `rewardAmount`.
+ * of the bill. "Amount" is always what left the account; with points on,
+ * the rest of the bill is taken as points / cashback (editable) and the
+ * transfer carries it as `rewardAmount`.
  */
 export function PayBillDialog({
   open,
@@ -59,7 +59,8 @@ export function PayBillDialog({
   const [source, setSource] = useState("");
   const [amount, setAmount] = useState("");
   const [usedPoints, setUsedPoints] = useState(false);
-  const [points, setPoints] = useState("");
+  // null = the bill minus what the account paid.
+  const [points, setPoints] = useState<string | null>(null);
   const [date, setDate] = useState(today);
   const [notes, setNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -71,7 +72,7 @@ export function PayBillDialog({
     setSource("");
     setAmount(outstanding > 0 ? String(outstanding) : "");
     setUsedPoints(false);
-    setPoints("");
+    setPoints(null);
     setDate(today);
     setNotes(
       contextLabel ? `Bill payment · ${contextLabel}` : `Bill payment · ${cardName}`,
@@ -80,19 +81,21 @@ export function PayBillDialog({
     /* eslint-enable react-hooks/set-state-in-effect */
   }, [open, outstanding, today, contextLabel, cardName]);
 
-  // "Amount" is what the payment clears; points / cashback pay part of it
-  // and the account the rest.
-  const reward = usedPoints ? Math.max(0, Math.round((Number(points) || 0) * 100) / 100) : 0;
-  const fromAccountAmt = Math.round(((Number(amount) || 0) - reward) * 100) / 100;
+  const r2 = (n: number) => Math.round(n * 100) / 100;
+  // "Amount" is what left the account. With points on, what it leaves of
+  // the bill is taken as points / cashback unless the user types a figure.
+  const amt = Number(amount) || 0;
+  const billGap = usedPoints && amt > 0 ? r2(Math.max(0, outstanding - amt)) : 0;
+  const reward = !usedPoints ? 0 : points === null ? billGap : r2(Math.max(0, Number(points) || 0));
+  const cleared = r2(amt + reward);
+  const remaining = r2(outstanding - cleared);
 
   async function submit() {
     setError(null);
     const fromAccountId = fundingSourceIds(source).accountId;
     if (!fromAccountId) return setError("Pick the account to pay from.");
-    const amt = Number(amount);
-    if (!amt || amt <= 0) return setError("Enter a payment amount.");
-    if (reward > 0 && fromAccountAmt <= 0) {
-      return setError("Points can't cover the whole payment here — the account has to pay at least part of it.");
+    if (!amt || amt <= 0) {
+      return setError(usedPoints ? "Enter what the account paid." : "Enter a payment amount.");
     }
     setSubmitting(true);
     try {
@@ -102,7 +105,7 @@ export function PayBillDialog({
         body: JSON.stringify({
           fromAccountId,
           toAccountId,
-          amount: fromAccountAmt,
+          amount: amt,
           ...(reward > 0 ? { rewardAmount: reward } : {}),
           date,
           notes: notes.trim() || undefined,
@@ -115,9 +118,9 @@ export function PayBillDialog({
       }
       const viaPoints = reward > 0 ? ` · ${formatINR(reward)} from points / cashback` : "";
       toast.success(
-        amt >= outstanding
+        remaining <= 0.005
           ? `Bill paid in full${viaPoints}`
-          : `Paid ${formatINR(amt)}${viaPoints} · ${formatINR(outstanding - amt)} remaining`,
+          : `Paid ${formatINR(cleared)}${viaPoints} · ${formatINR(remaining)} remaining`,
       );
       await mutateBalances();
       router.refresh();
@@ -144,12 +147,12 @@ export function PayBillDialog({
           <div className="grid grid-cols-2 gap-3">
             <label className="block">
               <span className="text-xs font-medium">
-                {usedPoints ? "Total cleared (₹)" : "Amount (₹)"}
+                {usedPoints ? "Paid from account (₹)" : "Amount (₹)"}
               </span>
               <AmountInput value={amount} onChange={setAmount} autoFocus />
-              {outstanding > 0 && Number(amount) > 0 && Number(amount) < outstanding && (
+              {outstanding > 0 && amt > 0 && remaining > 0.005 && (
                 <span className="mt-1 block text-[11px] text-muted-foreground">
-                  Partial · {formatINR(outstanding - Number(amount))} will remain
+                  Partial · {formatINR(remaining)} will remain
                 </span>
               )}
             </label>
@@ -162,33 +165,50 @@ export function PayBillDialog({
             <div className="rounded-lg border bg-muted/30 p-3 space-y-2">
               <label className="block">
                 <span className="text-xs font-medium">Points / cashback used (₹)</span>
-                <AmountInput value={points} onChange={setPoints} placeholder="0" />
+                <AmountInput
+                  value={points ?? (billGap > 0 ? String(billGap) : "")}
+                  onChange={(v) => setPoints(v)}
+                  placeholder="0"
+                />
               </label>
-              {reward > 0 && fromAccountAmt > 0 ? (
+              {points === null && billGap > 0 ? (
                 <p className="text-[11px] text-muted-foreground">
-                  Clears {formatINR(Number(amount) || 0)} on the card —{" "}
-                  <span className="font-medium text-foreground">
-                    {formatINR(fromAccountAmt)} from the account
-                  </span>{" "}
-                  + {formatINR(reward)} points / cashback, recorded as Cashback / Rewards income on
-                  the card.
+                  The bill is {formatINR(outstanding)} and the account pays {formatINR(amt)}, so the{" "}
+                  <span className="font-medium text-foreground">{formatINR(billGap)}</span> difference
+                  is taken as points / cashback — Cashback / Rewards income on the card.
                 </p>
-              ) : reward > 0 ? (
-                <p className="text-[11px] text-destructive">
-                  More than the total — the account has to pay at least part of it.
+              ) : reward > 0 && amt > 0 ? (
+                <p className="text-[11px] text-muted-foreground">
+                  Clears{" "}
+                  <span className="font-medium text-foreground">{formatINR(cleared)}</span> on the
+                  card — {formatINR(amt)} from the account + {formatINR(reward)} points / cashback,
+                  recorded as Cashback / Rewards income on the card.
+                  {outstanding > 0 && cleared - outstanding > 0.005
+                    ? ` That's ${formatINR(r2(cleared - outstanding))} more than the bill.`
+                    : ""}
                 </p>
               ) : (
                 <p className="text-[11px] text-muted-foreground">
-                  Reward points or app cashback that paid part of this bill. The account pays
-                  the rest.
+                  {outstanding > 0
+                    ? `Enter what the account paid above — the rest of the ${formatINR(outstanding)} bill is taken as points / cashback.`
+                    : "Reward points or app cashback used with this payment."}
                 </p>
+              )}
+              {points !== null && billGap > 0 && reward !== billGap && (
+                <button
+                  type="button"
+                  className="block text-[11px] font-medium text-primary underline-offset-2 hover:underline"
+                  onClick={() => setPoints(null)}
+                >
+                  Use the difference ({formatINR(billGap)})
+                </button>
               )}
               <button
                 type="button"
                 className="text-[11px] text-muted-foreground underline underline-offset-2"
                 onClick={() => {
                   setUsedPoints(false);
-                  setPoints("");
+                  setPoints(null);
                 }}
               >
                 No points used
@@ -212,7 +232,7 @@ export function PayBillDialog({
                 enabled={open}
                 direction="out"
                 kinds={["BANK", "WALLET", "CASH"]}
-                amount={Math.max(0, fromAccountAmt)}
+                amount={amt}
                 excludeAccountIds={excludeAccountIds}
               />
             </div>

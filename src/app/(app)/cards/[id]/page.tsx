@@ -6,11 +6,10 @@ import { canAccessRecord } from "@/lib/permissions";
 import { computeAccountBalance } from "@/lib/account-balance";
 import { computeAccountAvailableLimit } from "@/lib/card-available-limit";
 import {
+  currentCardBill,
   materializeStatementsFor,
-  PAYMENT_CLEARED_SELECT,
   paymentCleared,
   sumCleared,
-  untaggedPaymentsToCard,
 } from "@/lib/card-statement-service";
 import { formatINR, formatDate } from "@/lib/utils";
 import {
@@ -120,111 +119,29 @@ export default async function CardDetailPage({
     const monthLastDay = new Date(Date.UTC(closeY, closeM + 1, 0)).getUTCDate();
     statementClosesOn = new Date(Date.UTC(closeY, closeM, Math.min(stmtDay, monthLastDay)));
   }
-  // Resolve "payment due by" + "amount due" with a 3-tier fallback:
-  //   1. Account.nextBillDue + nextBillAmount — explicit manual override
-  //      captured at card onboarding (e.g. for an existing card whose
-  //      first cycle pre-dates the app).
-  //   2. Oldest unpaid CardStatement — the auto-managed source of truth
-  //      once cycles start closing. Outstanding = totalDue − tagged
-  //      payments.
-  //   3. Compute from balance + statementDate + gracePeriod when neither
-  //      exists yet (e.g. card just added with openingBalance, no
-  //      transactions, no statement materialised). Bill = current balance
-  //      minus charges since the most recent close.
-  const upcomingStatement =
-    isCredit && card.accountId
-      ? await prisma.cardStatement.findFirst({
-          where: { accountId: card.accountId, paidAt: null },
-          orderBy: { dueDate: "asc" },
-          select: {
-            id: true,
-            dueDate: true,
-            totalDue: true,
-            payments: { select: PAYMENT_CLEARED_SELECT },
+  // "Payment due by" + "amount due": the bill the next payment goes
+  // against — a manual override, else the oldest unpaid statement, else an
+  // estimate from the balance (see currentCardBill). `billTotal` /
+  // `billPaidSoFar` let the UI show "₹X due of ₹Y · ₹Z paid" after a
+  // partial payment; billTotal is null when there's no bill or only an
+  // estimate.
+  const bill =
+    isCredit && card.accountId && card.account
+      ? await currentCardBill(
+          {
+            id: card.accountId,
+            statementDate: stmtDay,
+            gracePeriod: grace,
+            nextBillDue: card.account.nextBillDue,
+            nextBillAmount: card.account.nextBillAmount,
           },
-        })
+          balance?.balance,
+        )
       : null;
-
-  let paymentDueBy: Date | null = null;
-  let amountDueNow = 0;
-  // Original bill total + cumulative paid for the active bill, so the UI
-  // can show "₹X due of ₹Y · ₹Z paid" when a partial payment has been made.
-  // Null when there's no active bill at all.
-  let billTotal: number | null = null;
-  let billPaidSoFar = 0;
-
-  const manualBillDue = card.account?.nextBillDue ?? null;
-  const manualBillAmount =
-    card.account?.nextBillAmount != null
-      ? Number(card.account.nextBillAmount)
-      : null;
-  // Subtract untagged transfers landing on this card account up to the
-  // manual due date — there's no CardStatement row to tag against, so
-  // payments toward the override are tracked via this fallback.
-  const manualPaidUntagged =
-    manualBillDue && card.accountId
-      ? await untaggedPaymentsToCard(card.accountId, manualBillDue)
-      : 0;
-  const manualRemaining =
-    manualBillAmount != null
-      ? Math.max(0, manualBillAmount - manualPaidUntagged)
-      : 0;
-  if (manualBillDue && manualBillAmount != null && manualRemaining > 0) {
-    paymentDueBy = manualBillDue;
-    billTotal = manualBillAmount;
-    billPaidSoFar = Math.min(manualBillAmount, manualPaidUntagged);
-    amountDueNow = manualRemaining;
-  } else if (upcomingStatement) {
-    paymentDueBy = upcomingStatement.dueDate;
-    const total = Number(upcomingStatement.totalDue);
-    const paid = sumCleared(upcomingStatement.payments);
-    billTotal = total;
-    billPaidSoFar = Math.min(total, paid);
-    amountDueNow = Math.max(0, total - paid);
-  } else if (isCredit && stmtDay && card.accountId && balance) {
-    // Fallback compute. Most recent close = sd of this month if today is
-    // past sd, otherwise sd of previous month. Due = close + grace.
-    const today = new Date();
-    const ty = today.getUTCFullYear();
-    const tm = today.getUTCMonth();
-    const td = today.getUTCDate();
-    let closeY = ty;
-    let closeM = tm;
-    if (td < stmtDay) {
-      closeM -= 1;
-      if (closeM < 0) {
-        closeM = 11;
-        closeY -= 1;
-      }
-    }
-    const monthLastDay = new Date(
-      Date.UTC(closeY, closeM + 1, 0),
-    ).getUTCDate();
-    const lastClose = new Date(
-      Date.UTC(closeY, closeM, Math.min(stmtDay, monthLastDay)),
-    );
-    paymentDueBy = new Date(lastClose.getTime() + (grace ?? 0) * 86400000);
-    // amount_due = balance_now − charges_after_last_close (payments after
-    // close cancel out algebraically — see derivation in PR description).
-    // Mirror the card-balance "owed" definition: EXPENSE + INVESTMENT BUY.
-    // Without INVESTMENT, a gold/jewel buy posted after close sits in
-    // `balance` but isn't subtracted out, inflating the just-closed bill.
-    const chargesAfterClose = await prisma.transaction.aggregate({
-      where: {
-        accountId: card.accountId,
-        date: { gt: lastClose },
-        OR: [
-          { type: "EXPENSE", transferId: null },
-          { type: "INVESTMENT", investmentAction: "BUY", transferId: null },
-        ],
-      },
-      _sum: { amount: true },
-    });
-    amountDueNow = Math.max(
-      0,
-      balance.balance - Number(chargesAfterClose._sum.amount ?? 0),
-    );
-  }
+  const paymentDueBy: Date | null = bill?.dueDate ?? null;
+  const amountDueNow = bill?.due ?? 0;
+  const billTotal: number | null = bill?.total ?? null;
+  const billPaidSoFar = bill?.paid ?? 0;
   const lastPayment =
     isCredit && card.accountId
       ? await prisma.transfer.findFirst({

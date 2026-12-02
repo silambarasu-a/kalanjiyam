@@ -75,11 +75,14 @@ In the form, a vehicle expense (any category under Vehicle — Toll, Fuel, …)
 picks its vehicle as the transaction dialog does; Fuel also takes the litres
 (or kWh / kg) and the odometer for mileage.
 
-A **Card bill payment** can add the reward points or app cashback (CRED,
-PhonePe, the card's own rewards…) that paid part of the bill: the bank keeps
-the debit the alert shows, the card is credited the debit plus the points, and
-the points are booked as Cashback / Rewards income on the card. The card
-page's Pay bill dialog has the same option ("Used points or cashback?").
+A **Card bill payment** shows the card's current bill (the card page's amount
+due) and takes what the bank didn't pay of it as the reward points or app
+cashback (CRED, PhonePe, the card's own rewards…) used on it — editable, and
+set to 0 for a part payment. The bank keeps the debit the alert shows, the
+card is credited the debit plus the points, and the points are booked as
+Cashback / Rewards income on the card. The card page's Pay bill dialog has the
+same option ("Used points or cashback?": enter what the account paid, the rest
+of the bill is the points).
 
 Parsed formats are in `src/lib/bank-alerts/parse.ts` and
 `src/lib/bank-alerts/parse-invest.ts`; run

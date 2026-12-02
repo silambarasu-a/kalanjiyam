@@ -8,6 +8,7 @@ import { prisma } from "@/lib/prisma";
 import { visibilityFilter, type canAccessRecord } from "@/lib/permissions";
 import { computeAccountBalance } from "@/lib/account-balance";
 import { computeAccountAvailableLimit } from "@/lib/card-available-limit";
+import { currentCardBill } from "@/lib/card-statement-service";
 import { isForeignWallet } from "@/lib/brokerage";
 import {
   normalizeFundingSourceOrder,
@@ -148,6 +149,38 @@ export async function fundingView(actor: Actor): Promise<FundingView> {
  * of its limit (no limit set → nothing to check). Brokerage wallets are
  * checked by createTransfer itself.
  */
+/** A credit card's current bill, as the card-bill form shows it. */
+export type FormCardBill = { due: number; total: number | null; dueDate: string | null };
+
+/**
+ * The bill each credit card in the form is being paid against — what the
+ * card's page shows as amount due — keyed by card id. A card with no bill
+ * (no statement yet and no statement day) is left out.
+ */
+export async function creditCardBills(funding: FundingView): Promise<Record<string, FormCardBill>> {
+  const credit = funding.cards.filter((c) => c.kind === "CREDIT" && c.accountId);
+  if (credit.length === 0) return {};
+  const accounts = await prisma.account.findMany({
+    where: { id: { in: credit.map((c) => c.accountId!) } },
+    select: { id: true, statementDate: true, gracePeriod: true, nextBillDue: true, nextBillAmount: true },
+  });
+  const byId = new Map(accounts.map((a) => [a.id, a]));
+  const out: Record<string, FormCardBill> = {};
+  await mapLimit(credit, 4, async (c) => {
+    const acc = byId.get(c.accountId!);
+    if (!acc) return;
+    const bill = await currentCardBill(acc, funding.cardDue[c.id]);
+    if (bill) {
+      out[c.id] = {
+        due: Math.round(bill.due * 100) / 100,
+        total: bill.total,
+        dueDate: bill.dueDate ? bill.dueDate.toISOString().slice(0, 10) : null,
+      };
+    }
+  });
+  return out;
+}
+
 export async function shortfall(accountId: string, amount: number): Promise<string | null> {
   const account = await prisma.account.findUnique({
     where: { id: accountId },

@@ -49,7 +49,7 @@ import {
   norm,
   type CategoryRow,
 } from "./match";
-import { cardPostingAccount, contactBalances, fundingView, mapLimit, shortfall, UNLINKED_DEBIT_CARD } from "./funds";
+import { cardPostingAccount, contactBalances, creditCardBills, fundingView, mapLimit, shortfall, UNLINKED_DEBIT_CARD } from "./funds";
 import { fundFit, parseInvestEmail, pickHolding, type FundAllotment, type ParsedInvest } from "./parse-invest";
 import { recordInvestmentBuy } from "@/lib/investment-buy";
 import { loadAmfiSchemes } from "@/lib/amfi";
@@ -1201,7 +1201,8 @@ export async function formView(conn: Conn, alertId: string) {
   const suggestedContact = known(lastContact) ?? byName?.id ?? null;
   const fund = fundDetails(a.details);
   const canBuy = type === "EXPENSE" && !fund && checkRoutePermission(actor.session, "investments", "write").allowed;
-  const [invest, vehicleRows, buyHoldings] = await Promise.all([
+  const canCardPay = type === "EXPENSE" && !a.cardId && !fund;
+  const [invest, vehicleRows, buyHoldings, bills] = await Promise.all([
     fund ? fundFormView(conn, actor, a, fund) : null,
     // The vehicles a vehicle expense can be tagged to — the transaction
     // dialog's list, for whoever may see the Vehicles page.
@@ -1215,6 +1216,9 @@ export async function formView(conn: Conn, alertId: string) {
     // A debit can be recorded as an investment, as the transaction page's
     // Invest tab does: into one of these, or a new holding.
     canBuy ? fundHoldings(actor, ["STOCK", "MUTUAL_FUND", "SIP"]) : null,
+    // A card bill payment: each card's current bill, so the form can show
+    // it and take what the bank didn't pay as points / cashback.
+    canCardPay ? creditCardBills(funding) : ({} as Awaited<ReturnType<typeof creditCardBills>>),
   ]);
   const defaultKind = fund
     ? "invest"
@@ -1234,9 +1238,12 @@ export async function formView(conn: Conn, alertId: string) {
         .map((c) => ({
           id: c.id,
           label: `${c.name}${c.last4 ? ` ••${c.last4}` : ""}`,
+          /** Everything owed on the card, billed or not. */
           due: funding.cardDue[c.id] ?? 0,
+          /** The bill the payment goes against (the card page's amount due). */
+          bill: bills[c.id] ?? null,
         })),
-      canCardPay: type === "EXPENSE" && !a.cardId && !fund,
+      canCardPay,
       suggestedContact,
       /** A Coin allotment: what was bought, and where it can go. */
       invest,
