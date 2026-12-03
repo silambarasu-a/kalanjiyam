@@ -1,7 +1,13 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { auth } from "@/lib/auth";
-import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
+import {
+  assertWorkspaceAccount,
+  assertWorkspaceCard,
+  assertWorkspaceRecords,
+  requireWorkspace,
+  WorkspaceAccessError,
+} from "@/lib/workspace";
 import { subscriptionUpdateSchema } from "@/lib/validators-domain";
 import { canModifyRecord } from "@/lib/permissions";
 import {
@@ -115,6 +121,11 @@ export async function PATCH(
       );
     }
     const d = parsed.data;
+    // Autopay pays from these as stored, so they have to be this
+    // workspace's and ones the caller may use.
+    await assertWorkspaceAccount(ctx.workspaceId, d.accountId, session);
+    if (d.cardId) await assertWorkspaceCard(ctx.workspaceId, d.cardId, session);
+    await assertWorkspaceRecords(ctx.workspaceId, { category: d.categoryId });
     const nextBilling = d.nextBillingDate ? parseDate(d.nextBillingDate) : null;
     const startedOn = d.startedOn ? parseDate(d.startedOn) : null;
     const endsOn =

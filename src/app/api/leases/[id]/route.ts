@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
+import { assertWorkspaceContact, requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import { leaseUpdateSchema } from "@/lib/validators-domain";
 
 function err(e: unknown) {
@@ -87,6 +87,8 @@ export async function PATCH(
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0].message }, { status: 400 });
     }
+    await assertWorkspaceContact(ctx.workspaceId, parsed.data.lessorContactId);
+    await assertWorkspaceContact(ctx.workspaceId, parsed.data.lesseeContactId);
     const updated = await prisma.lease.update({
       where: { id },
       data: {

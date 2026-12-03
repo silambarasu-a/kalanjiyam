@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
+import { assertWorkspaceMembers, requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import { familyCreateSchema } from "@/lib/validators-domain";
 
 function error(err: unknown) {
@@ -105,6 +105,9 @@ export async function POST(request: Request) {
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0].message }, { status: 400 });
     }
+    // A contact links only to a member of this workspace — any other user
+    // id would show that person's name and email on the contacts list.
+    await assertWorkspaceMembers(ctx.workspaceId, [parsed.data.userId]);
     const member = await prisma.contact.create({
       data: {
         workspaceId: ctx.workspaceId,

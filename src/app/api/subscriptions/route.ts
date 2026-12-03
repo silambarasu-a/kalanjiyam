@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { auth } from "@/lib/auth";
-import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
+import { assertWorkspaceRecords, requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import {
   subscriptionCreateSchema,
   subscriptionListQuerySchema,
@@ -108,6 +108,7 @@ export async function POST(request: Request) {
       );
     }
     const data = parsed.data;
+    await assertWorkspaceRecords(ctx.workspaceId, { category: data.categoryId });
 
     // Verify the chosen source is in this workspace and accessible.
     if (data.accountId) {

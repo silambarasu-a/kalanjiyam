@@ -56,6 +56,17 @@ export async function PATCH(
       );
     }
     const d = parsed.data;
+    // An animal re-pointed on the log has to be one of this batch's, as on
+    // the log's create.
+    if (d.animalId) {
+      const animal = await prisma.livestockAnimal.findUnique({
+        where: { id: d.animalId },
+        select: { batchId: true },
+      });
+      if (!animal || animal.batchId !== id) {
+        return NextResponse.json({ error: "Animal not found" }, { status: 404 });
+      }
+    }
     const totalKg = d.totalKg ?? Number(existing.totalKg);
     const sampleSize = d.sampleSize ?? existing.sampleSize;
     await prisma.weighingLog.update({

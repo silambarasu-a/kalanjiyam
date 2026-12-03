@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { auth } from "@/lib/auth";
-import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
+import { assertWorkspaceRecords, requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import { canAccessRecord, canModifyRecord } from "@/lib/permissions";
 import { insuranceClaimCreateSchema } from "@/lib/validators-domain";
 import { InvestmentKind, ClaimStatus } from "@/generated/prisma/client";
@@ -97,6 +97,8 @@ export async function POST(
       );
     }
     const data = parsed.data;
+    // The vehicle a policy or claim is for has to be this workspace's.
+    await assertWorkspaceRecords(ctx.workspaceId, { vehicle: data.vehicleId });
 
     // If a member is specified, it must belong to this policy. This guards
     // against cross-policy member-id injection.

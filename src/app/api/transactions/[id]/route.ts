@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
+import { assertWorkspaceRecords, requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import { canModifyRecord } from "@/lib/permissions";
 import { transactionUpdateSchema } from "@/lib/validators-domain";
 import {
@@ -386,6 +386,15 @@ const body = await request.json();
         return NextResponse.json({ error: "Vehicle not found" }, { status: 404 });
       }
     }
+
+    // The other records an edit can link to: this workspace's only (a
+    // category may also be a shared global one).
+    await assertWorkspaceRecords(ctx.workspaceId, {
+      category: parsed.data.categoryId,
+      contact: parsed.data.beneficiaryContactId,
+      insuranceClaim: parsed.data.claimId,
+      event: parsed.data.eventId,
+    });
 
     // Edit-window check (closed-loan, statement-closed, then N-day window).
     // OWNER/ADMIN can pass `force: true` to bypass.

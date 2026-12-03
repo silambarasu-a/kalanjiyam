@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
+import { assertWorkspaceMembers, requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import { familyUpdateSchema } from "@/lib/validators-domain";
 import { archiveAttachmentsForOwner } from "@/lib/attachment-archive";
 
@@ -26,6 +26,10 @@ export async function PATCH(
     const existing = await prisma.contact.findUnique({ where: { id } });
     if (!existing || existing.workspaceId !== ctx.workspaceId) {
       return NextResponse.json({ error: "Not found" }, { status: 404 });
+    }
+    // A contact links only to a member of this workspace.
+    if (parsed.data.userId && parsed.data.userId !== existing.userId) {
+      await assertWorkspaceMembers(ctx.workspaceId, [parsed.data.userId]);
     }
     const member = await prisma.contact.update({
       where: { id },

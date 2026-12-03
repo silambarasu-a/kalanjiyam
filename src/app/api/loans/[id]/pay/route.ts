@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { auth } from "@/lib/auth";
-import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
+import { assertWorkspaceAccount, requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import { canAccessRecord } from "@/lib/permissions";
 import { loanPaymentSchema } from "@/lib/validators-domain";
 import { splitPayment, advanceByCycle, type LoanFrequency } from "@/lib/loan-math";
@@ -89,6 +89,9 @@ export async function POST(
     }
     const data = parsed.data;
 
+    // An account sent with the payment has to be this workspace's and one
+    // the caller may use — balances are summed by account alone.
+    await assertWorkspaceAccount(ctx.workspaceId, data.accountId, session);
     let resolvedAccountId: string | null = data.accountId ?? null;
     if (data.cardId) {
       const card = await prisma.card.findUnique({ where: { id: data.cardId } });

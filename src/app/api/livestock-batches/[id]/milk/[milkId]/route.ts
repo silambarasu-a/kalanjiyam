@@ -61,6 +61,17 @@ export async function PATCH(
       );
     }
     const d = parsed.data;
+    // An animal re-pointed on the log has to be one of this batch's, as on
+    // the log's create.
+    if (d.animalId) {
+      const animal = await prisma.livestockAnimal.findUnique({
+        where: { id: d.animalId },
+        select: { batchId: true },
+      });
+      if (!animal || animal.batchId !== id) {
+        return NextResponse.json({ error: "Animal not found" }, { status: 404 });
+      }
+    }
 
     // If a Transaction is linked, the sale total must stay constant —
     // refuse rate / soldLitres changes that would alter the cashflow

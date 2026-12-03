@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { auth } from "@/lib/auth";
-import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
+import { assertWorkspaceRecords, requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import { canAccessRecord, visibilityFilter } from "@/lib/permissions";
 import { investmentCreateSchema } from "@/lib/validators-domain";
 import { computeReminderSchedule, policyReminderCount } from "@/lib/reminder-schedule";
@@ -105,6 +105,8 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: parsed.error.issues[0].message }, { status: 400 });
     }
     const data = parsed.data;
+    // The vehicle a policy or claim is for has to be this workspace's.
+    await assertWorkspaceRecords(ctx.workspaceId, { vehicle: data.vehicleId });
 
     if (data.accountId) {
       const account = await prisma.account.findUnique({ where: { id: data.accountId } });

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
+import { assertWorkspaceRecords, requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import { livestockBatchUpdateSchema } from "@/lib/validators-domain";
 import { batchDeleteBlocker, deleteBatches } from "@/lib/livestock-head";
 
@@ -281,6 +281,11 @@ export async function PATCH(
     if (!parsed.success) {
       return NextResponse.json({ error: parsed.error.issues[0].message }, { status: 400 });
     }
+    // The contract and land a batch is tied to have to be this workspace's.
+    await assertWorkspaceRecords(ctx.workspaceId, {
+      livestockContract: parsed.data.contractId,
+      land: parsed.data.landId,
+    });
     const updated = await prisma.livestockBatch.update({
       where: { id },
       data: {

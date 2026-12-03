@@ -1,6 +1,6 @@
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { checkRoutePermission, type Feature } from "@/lib/permissions";
+import { canAccessRecord, checkRoutePermission, type Feature } from "@/lib/permissions";
 
 export class WorkspaceAccessError extends Error {
   constructor(
@@ -91,4 +91,126 @@ export async function assertWorkspaceContact(
   if (!fm || fm.workspaceId !== workspaceId) {
     throw new WorkspaceAccessError(404, "Contact not found");
   }
+}
+
+type AccessSession = Parameters<typeof canAccessRecord>[0];
+
+/**
+ * Verify an account id taken from a request is this workspace's and — given
+ * the session — one the caller may use. Balances are summed by accountId
+ * alone, so a foreign id would move another workspace's money.
+ * Throws WorkspaceAccessError(404 / 403).
+ */
+export async function assertWorkspaceAccount(
+  workspaceId: string,
+  accountId: string | null | undefined,
+  session?: AccessSession,
+): Promise<void> {
+  if (!accountId) return;
+  const a = await prisma.account.findUnique({
+    where: { id: accountId },
+    select: { workspaceId: true, ownerUserId: true, sharedWithUserIds: true },
+  });
+  if (!a || a.workspaceId !== workspaceId) throw new WorkspaceAccessError(404, "Account not found");
+  if (session && !canAccessRecord(session, a)) throw new WorkspaceAccessError(403, "Forbidden");
+}
+
+/**
+ * Verify a card id taken from a request is this workspace's and — given the
+ * session — one the caller may use. Returns the card's own account (null for
+ * a debit card without one).
+ */
+export async function assertWorkspaceCard(
+  workspaceId: string,
+  cardId: string,
+  session?: AccessSession,
+): Promise<{ accountId: string | null; kind: "CREDIT" | "DEBIT" }> {
+  const c = await prisma.card.findUnique({
+    where: { id: cardId },
+    select: { workspaceId: true, accountId: true, kind: true, ownerUserId: true, sharedWithUserIds: true },
+  });
+  if (!c || c.workspaceId !== workspaceId) throw new WorkspaceAccessError(404, "Card not found");
+  if (session && !canAccessRecord(session, c)) throw new WorkspaceAccessError(403, "Forbidden");
+  return { accountId: c.accountId, kind: c.kind };
+}
+
+type ScopedKind =
+  | "category"
+  | "vehicle"
+  | "loan"
+  | "worker"
+  | "cropBatch"
+  | "livestockBatch"
+  | "livestockAnimal"
+  | "insuranceClaim"
+  | "event"
+  | "livestockContract"
+  | "land"
+  | "contact";
+
+const SCOPED: Record<ScopedKind, { label: string; owner: (id: string) => Promise<string | null | undefined> }> = {
+  // Seeded categories are global (workspaceId null) and shared by all.
+  category: {
+    label: "Category",
+    owner: async (id) => {
+      const c = await prisma.category.findUnique({ where: { id }, select: { workspaceId: true } });
+      return c ? (c.workspaceId ?? "*") : undefined;
+    },
+  },
+  vehicle: { label: "Vehicle", owner: async (id) => (await prisma.vehicle.findUnique({ where: { id }, select: { workspaceId: true } }))?.workspaceId },
+  loan: { label: "Loan", owner: async (id) => (await prisma.loan.findUnique({ where: { id }, select: { workspaceId: true } }))?.workspaceId },
+  worker: { label: "Worker", owner: async (id) => (await prisma.worker.findUnique({ where: { id }, select: { workspaceId: true } }))?.workspaceId },
+  cropBatch: {
+    label: "Crop batch",
+    owner: async (id) =>
+      (await prisma.cropBatch.findUnique({ where: { id }, select: { crop: { select: { workspaceId: true } } } }))?.crop.workspaceId,
+  },
+  livestockBatch: {
+    label: "Livestock batch",
+    owner: async (id) =>
+      (await prisma.livestockBatch.findUnique({ where: { id }, select: { livestock: { select: { workspaceId: true } } } }))
+        ?.livestock.workspaceId,
+  },
+  livestockAnimal: {
+    label: "Animal",
+    owner: async (id) =>
+      (
+        await prisma.livestockAnimal.findUnique({
+          where: { id },
+          select: { batch: { select: { livestock: { select: { workspaceId: true } } } } },
+        })
+      )?.batch.livestock.workspaceId,
+  },
+  insuranceClaim: {
+    label: "Claim",
+    owner: async (id) => (await prisma.insuranceClaim.findUnique({ where: { id }, select: { workspaceId: true } }))?.workspaceId,
+  },
+  event: { label: "Event", owner: async (id) => (await prisma.event.findUnique({ where: { id }, select: { workspaceId: true } }))?.workspaceId },
+  livestockContract: {
+    label: "Contract",
+    owner: async (id) => (await prisma.livestockContract.findUnique({ where: { id }, select: { workspaceId: true } }))?.workspaceId,
+  },
+  land: { label: "Land", owner: async (id) => (await prisma.land.findUnique({ where: { id }, select: { workspaceId: true } }))?.workspaceId },
+  contact: { label: "Contact", owner: async (id) => (await prisma.contact.findUnique({ where: { id }, select: { workspaceId: true } }))?.workspaceId },
+};
+
+/**
+ * Verify every record id a request links to is this workspace's (a
+ * category may also be a shared global one). Null / missing ids are
+ * skipped. Throws WorkspaceAccessError(404) naming the first that isn't.
+ */
+export async function assertWorkspaceRecords(
+  workspaceId: string,
+  ids: Partial<Record<ScopedKind, string | null | undefined>>,
+): Promise<void> {
+  const entries = (Object.entries(ids) as Array<[ScopedKind, string | null | undefined]>).filter(
+    (e): e is [ScopedKind, string] => typeof e[1] === "string" && e[1].length > 0,
+  );
+  const owners = await Promise.all(entries.map(([k, id]) => SCOPED[k].owner(id)));
+  entries.forEach(([k], i) => {
+    const o = owners[i];
+    if (o !== workspaceId && !(k === "category" && o === "*")) {
+      throw new WorkspaceAccessError(404, `${SCOPED[k].label} not found`);
+    }
+  });
 }

@@ -1,7 +1,12 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { auth } from "@/lib/auth";
-import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
+import {
+  assertWorkspaceAccount,
+  assertWorkspaceCard,
+  requireWorkspace,
+  WorkspaceAccessError,
+} from "@/lib/workspace";
 import { utilityProviderUpdateSchema } from "@/lib/validators-domain";
 import { canModifyRecord } from "@/lib/permissions";
 import { initialNextBillDate } from "@/lib/bill-schedule";
@@ -101,6 +106,10 @@ export async function PATCH(
       );
     }
     const d = parsed.data;
+    // Autopay pays bills from these as stored, so they have to be this
+    // workspace's and ones the caller may use.
+    await assertWorkspaceAccount(ctx.workspaceId, d.accountId, session);
+    if (d.cardId) await assertWorkspaceCard(ctx.workspaceId, d.cardId, session);
 
     // Prepaid forces recurrence/autopay off — the two billing modes are
     // mutually exclusive (a prepaid connection is paid up front, never

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
+import { assertWorkspaceRecords, requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import { canAccessRecord, visibilityFilter } from "@/lib/permissions";
 import { transactionCreateSchema } from "@/lib/validators-domain";
 import {
@@ -315,6 +315,20 @@ export async function POST(request: Request) {
         );
       }
     }
+
+    // Every record the transaction links to has to be this workspace's (a
+    // category may also be a shared global one): a foreign loan id would let
+    // this row's edits and deletes rewrite another workspace's loan, and a
+    // foreign batch, event or category would show up in its reports.
+    await assertWorkspaceRecords(ctx.workspaceId, {
+      category: data.categoryId,
+      loan: data.loanId,
+      worker: data.workerId,
+      cropBatch: data.cropBatchId,
+      livestockBatch: data.livestockBatchId,
+      insuranceClaim: data.claimId,
+      event: data.eventId,
+    });
 
     // Resolve account vs card. If a card is selected for payment, route the
     // transaction through the card's companion account so balance math works.

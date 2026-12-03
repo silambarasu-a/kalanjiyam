@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { auth } from "@/lib/auth";
-import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
+import { assertWorkspaceRecords, requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import { canAccessRecord, canModifyRecord } from "@/lib/permissions";
 import { investmentUpdateSchema } from "@/lib/validators-domain";
 import { checkDayWindowEditAllowed } from "@/lib/transaction-edit-lock";
@@ -195,6 +195,8 @@ export async function PATCH(
       return NextResponse.json({ error: parsed.error.issues[0].message }, { status: 400 });
     }
     const data = parsed.data;
+    // The vehicle a policy or claim is for has to be this workspace's.
+    await assertWorkspaceRecords(ctx.workspaceId, { vehicle: data.vehicleId });
 
     // Gold holdings backed by an itemised bill are owned by the gold
     // routes. The splits path below recomputes amount/quantity as

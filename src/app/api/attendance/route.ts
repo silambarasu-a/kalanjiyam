@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
+import { assertWorkspaceRecords, requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import {
   attendanceBatchSchema,
   attendanceUpsertSchema,
@@ -97,6 +97,10 @@ export async function POST(request: Request) {
           { status: lock.status },
         );
       }
+      await assertWorkspaceRecords(ctx.workspaceId, {
+        cropBatch: parsed.data.cropBatchId,
+        livestockBatch: parsed.data.livestockBatchId,
+      });
       const ids = parsed.data.entries.map((e) => e.workerId);
       const valid = await prisma.worker.findMany({
         where: { id: { in: ids }, workspaceId: ctx.workspaceId },
@@ -154,6 +158,10 @@ export async function POST(request: Request) {
         { status: lock.status },
       );
     }
+    await assertWorkspaceRecords(ctx.workspaceId, {
+      cropBatch: parsed.data.cropBatchId,
+      livestockBatch: parsed.data.livestockBatchId,
+    });
     const worker = await prisma.worker.findUnique({ where: { id: parsed.data.workerId } });
     if (!worker || worker.workspaceId !== ctx.workspaceId) {
       return NextResponse.json({ error: "Worker not found" }, { status: 404 });

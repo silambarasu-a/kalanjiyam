@@ -4,8 +4,11 @@ import { prisma } from "@/lib/prisma";
 import {
   requireWorkspace,
   WorkspaceAccessError,
+  assertWorkspaceAccount,
+  assertWorkspaceCard,
   assertWorkspaceContact,
 } from "@/lib/workspace";
+import { auth } from "@/lib/auth";
 import {
   TransactionType,
   VehicleDisposalKind,
@@ -99,26 +102,15 @@ export async function POST(
 
     // Resolve the card's companion account so the txn lands on the right
     // ledger (matches /api/transactions card-routing pattern).
+    // The card or account the sale money goes to: this workspace's and one
+    // the caller may use (a member's private account isn't anyone's).
+    const session = await auth();
     let resolvedAccountId: string | null = data.accountId ?? null;
     if (data.cardId) {
-      const card = await prisma.card.findUnique({
-        where: { id: data.cardId },
-        select: { workspaceId: true, accountId: true },
-      });
-      if (!card || card.workspaceId !== ctx.workspaceId) {
-        return NextResponse.json({ error: "Card not found" }, { status: 404 });
-      }
+      const card = await assertWorkspaceCard(ctx.workspaceId, data.cardId, session);
       resolvedAccountId = card.accountId ?? resolvedAccountId;
     }
-    if (data.accountId) {
-      const acct = await prisma.account.findUnique({
-        where: { id: data.accountId },
-        select: { workspaceId: true },
-      });
-      if (!acct || acct.workspaceId !== ctx.workspaceId) {
-        return NextResponse.json({ error: "Account not found" }, { status: 404 });
-      }
-    }
+    await assertWorkspaceAccount(ctx.workspaceId, data.accountId, session);
 
     const disposedAt = new Date(data.date);
     const result = await prisma.$transaction(async (tx) => {

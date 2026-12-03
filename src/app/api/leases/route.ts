@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
+import { assertWorkspaceContact, requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import { leaseCreateSchema } from "@/lib/validators-domain";
 import { computeLeaseSchedule } from "@/lib/lease-schedule";
 import {
@@ -95,6 +95,8 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: parsed.error.issues[0].message }, { status: 400 });
     }
     const data = parsed.data;
+    await assertWorkspaceContact(ctx.workspaceId, data.lessorContactId);
+    await assertWorkspaceContact(ctx.workspaceId, data.lesseeContactId);
 
     // Verify asset ownership.
     if (data.assetType === "CROP_BATCH" && data.cropBatchId) {

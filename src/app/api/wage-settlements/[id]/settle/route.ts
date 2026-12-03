@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { auth } from "@/lib/auth";
-import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
+import { assertWorkspaceAccount, requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import { canAccessRecord } from "@/lib/permissions";
 import { wageSettlementSettleSchema } from "@/lib/validators-domain";
 import {
@@ -47,6 +47,9 @@ export async function POST(
       return NextResponse.json({ error: "Already settled" }, { status: 400 });
     }
 
+    // An account sent with the payment has to be this workspace's and one
+    // the caller may use — balances are summed by account alone.
+    await assertWorkspaceAccount(ctx.workspaceId, parsed.data.paymentAccountId, session);
     let resolvedAccountId: string | null = parsed.data.paymentAccountId ?? null;
     if (parsed.data.paymentCardId) {
       const card = await prisma.card.findUnique({ where: { id: parsed.data.paymentCardId } });

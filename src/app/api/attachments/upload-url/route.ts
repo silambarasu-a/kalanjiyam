@@ -6,7 +6,7 @@ import {
   getAttachmentPolicy,
   isMimeAllowed,
 } from "@/lib/attachments";
-import { assertOwnerInWorkspace } from "@/lib/attachment-owners";
+import { assertOwnerInWorkspace, draftOwnerAllowed } from "@/lib/attachment-owners";
 import { isS3Configured, presignPut, S3ConfigError } from "@/lib/s3";
 
 function err(e: unknown) {
@@ -66,15 +66,15 @@ export async function POST(request: Request) {
     // owner check — the client mints the parent's UUID up-front and
     // uses it as ownerId. The orphan-GC cron sweeps any drafts where
     // the parent row never materializes.
-    if (!draft) {
-      const ownerOk = await assertOwnerInWorkspace(
-        ownerKind,
-        ownerId,
-        ctx.workspaceId,
-      );
-      if (!ownerOk) {
-        return NextResponse.json({ error: "Owner not found" }, { status: 404 });
-      }
+    // A draft's owner may not exist yet, but it can't be another
+    // workspace's row.
+    const ownerOk = await (draft ? draftOwnerAllowed : assertOwnerInWorkspace)(
+      ownerKind,
+      ownerId,
+      ctx.workspaceId,
+    );
+    if (!ownerOk) {
+      return NextResponse.json({ error: "Owner not found" }, { status: 404 });
     }
 
     const key = buildAttachmentKey({

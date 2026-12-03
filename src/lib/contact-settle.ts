@@ -141,7 +141,10 @@ export async function settleContactCharges(
     }
     if (!canAccessRecord(session, card)) throw new SettleError(403, "Forbidden");
     resolvedAccountId = card.accountId ?? resolvedAccountId;
-  } else if (resolvedAccountId) {
+  }
+  // The account sent — on its own, or behind a debit card with no account of
+  // its own — has to be this workspace's and one the caller may use.
+  if (resolvedAccountId && resolvedAccountId === (data.accountId ?? null)) {
     const acc = await prisma.account.findUnique({
       where: { id: resolvedAccountId },
       select: {

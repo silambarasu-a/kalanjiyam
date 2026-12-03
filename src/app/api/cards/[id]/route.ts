@@ -5,6 +5,8 @@ import {
   WorkspaceAccessError,
   assertWorkspaceMembers,
   assertWorkspaceContact,
+  assertWorkspaceAccount,
+  assertWorkspaceCard,
 } from "@/lib/workspace";
 import { canAccessRecord, canModifyRecord } from "@/lib/permissions";
 import { auth } from "@/lib/auth";
@@ -86,13 +88,15 @@ export async function PATCH(
       if (nextParentCardId === id) {
         return NextResponse.json({ error: "A card can't be its own parent." }, { status: 400 });
       }
-      const parent = await prisma.card.findUnique({
-        where: { id: nextParentCardId },
-        select: { workspaceId: true, kind: true },
-      });
-      if (!parent || parent.workspaceId !== ctx.workspaceId || parent.kind !== "CREDIT") {
-        return NextResponse.json({ error: "Invalid parent card." }, { status: 400 });
+      if (nextParentCardId !== existing.parentCardId) {
+        const parent = await assertWorkspaceCard(ctx.workspaceId, nextParentCardId, session);
+        if (parent.kind !== "CREDIT") {
+          return NextResponse.json({ error: "Invalid parent card." }, { status: 400 });
+        }
       }
+    }
+    if (parsed.data.parentAccountId && parsed.data.parentAccountId !== existing.parentAccountId) {
+      await assertWorkspaceAccount(ctx.workspaceId, parsed.data.parentAccountId, session);
     }
     const card = await prisma.card.update({
       where: { id },

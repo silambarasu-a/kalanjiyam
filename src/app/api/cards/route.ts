@@ -5,6 +5,8 @@ import {
   WorkspaceAccessError,
   assertWorkspaceMembers,
   assertWorkspaceContact,
+  assertWorkspaceAccount,
+  assertWorkspaceCard,
 } from "@/lib/workspace";
 import { visibilityFilter } from "@/lib/permissions";
 import { auth } from "@/lib/auth";
@@ -225,15 +227,17 @@ export async function POST(request: Request) {
         { status: 400 },
       );
     }
+    const session = await auth();
     if (parsed.data.parentCardId) {
-      const parent = await prisma.card.findUnique({
-        where: { id: parsed.data.parentCardId },
-        select: { workspaceId: true, kind: true },
-      });
-      if (!parent || parent.workspaceId !== ctx.workspaceId || parent.kind !== "CREDIT") {
+      const parent = await assertWorkspaceCard(ctx.workspaceId, parsed.data.parentCardId, session);
+      if (parent.kind !== "CREDIT") {
         return NextResponse.json({ error: "Invalid parent card." }, { status: 400 });
       }
     }
+    // An existing account taken as the card's own, or the bank account a
+    // debit card draws on: this workspace's, and one the caller may use.
+    await assertWorkspaceAccount(ctx.workspaceId, parsed.data.accountId, session);
+    await assertWorkspaceAccount(ctx.workspaceId, parsed.data.parentAccountId, session);
     const result = await prisma.$transaction(async (tx) => {
       let companionAccountId: string | null = parsed.data.accountId ?? null;
       if (parsed.data.kind === "CREDIT" && !companionAccountId) {
