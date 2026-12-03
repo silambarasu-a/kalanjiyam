@@ -84,6 +84,16 @@ Cashback / Rewards income on the card. The card page's Pay bill dialog has the
 same option ("Used points or cashback?": enter what the account paid, the rest
 of the bill is the points).
 
+**Bill or recharge** records a debit against a connection on the Bills page,
+as its Pay and Recharge do (the same writes, in `src/lib/utility-payments.ts`).
+A postpaid connection's unpaid bill is marked paid — an estimated bill takes
+the amount paid, a short payment can draw the rest from the provider's
+advance, and "A new bill" adds one that isn't there yet. A prepaid
+connection's validity moves on by the plan's days (onto what's left, unless
+unticked) and its expiry reminder with it. The form opens on it when the payee
+names a connection ("TNEB", "BILLDESK TANGEDCO", "Reliance Jio"), or reads like
+a bill and the amount is a connection's unpaid bill or last recharge.
+
 Parsed formats are in `src/lib/bank-alerts/parse.ts` and
 `src/lib/bank-alerts/parse-invest.ts`; run
 `npx tsx scripts/test-bank-alerts.ts` after changing them. A bank email that
