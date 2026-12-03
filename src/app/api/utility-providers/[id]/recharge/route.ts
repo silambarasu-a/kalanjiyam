@@ -6,16 +6,8 @@ import { utilityRechargeSchema } from "@/lib/validators-domain";
 import { canAccessRecord, canModifyRecord } from "@/lib/permissions";
 import { sendPaymentConfirmationEmail } from "@/lib/notifications-payment";
 import { resolveUtilityCategoryId } from "@/lib/utility-category";
-import { resyncPrepaidReminder } from "@/lib/prepaid-reminder";
-import {
-  computeRechargeExpiry,
-  formatBillDate,
-  utilityKindLabel,
-} from "@/lib/bill-schedule";
-import {
-  TransactionKind,
-  TransactionType,
-} from "@/generated/prisma/client";
+import { computeRechargeExpiry } from "@/lib/bill-schedule";
+import { writeRecharge } from "@/lib/utility-payments";
 
 function err(e: unknown) {
   if (e instanceof WorkspaceAccessError) {
@@ -174,42 +166,21 @@ export async function POST(
       provider.kind,
     );
 
-    const result = await prisma.$transaction(async (tx) => {
-      const txn = await tx.transaction.create({
-        data: {
-          workspaceId: ctx.workspaceId,
-          type: TransactionType.EXPENSE,
-          kind: TransactionKind.UTILITY_BILL,
-          amount: d.amount,
-          description:
-            d.notes?.trim() ||
-            `${utilityKindLabel(provider.kind)}: ${provider.providerName} recharge — valid till ${formatBillDate(newValidUntil)}`,
-          date: paidOn,
-          categoryId,
-          accountId: resolvedAccountId,
-          cardId: resolvedCardId,
-          utilityProviderId: provider.id,
-          userId: ctx.userId,
-          createdByUserId: ctx.userId,
-        },
-      });
-      await tx.utilityProvider.update({
-        where: { id: provider.id },
-        data: {
-          validUntil: newValidUntil,
-          // Remember the plan length so the next recharge dialog prefills.
-          rechargeValidityDays:
-            d.validityDays != null ? d.validityDays : undefined,
-        },
-      });
-      // Delete-and-recreate the validity reminder on the new expiry.
-      await resyncPrepaidReminder(tx, {
+    const result = await prisma.$transaction((tx) =>
+      writeRecharge(tx, {
         workspaceId: ctx.workspaceId,
-        providerId: provider.id,
+        userId: ctx.userId,
+        provider,
+        amount: d.amount,
         validUntil: newValidUntil,
-      });
-      return { transactionId: txn.id };
-    });
+        validityDays: d.validityDays ?? null,
+        paidOn,
+        accountId: resolvedAccountId,
+        cardId: resolvedCardId,
+        categoryId,
+        description: d.notes,
+      }),
+    );
 
     void sendPaymentConfirmationEmail({
       workspaceId: ctx.workspaceId,

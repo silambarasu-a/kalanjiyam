@@ -49,7 +49,7 @@ import {
 } from "./new-holding-panel";
 import { cn, formatINR } from "@/lib/utils";
 
-type Kind = "expense" | "transfer" | "card" | "contact" | "invest";
+type Kind = "expense" | "transfer" | "card" | "contact" | "invest" | "bill";
 type Purpose = "owed" | "settle" | "none";
 type LeftoverKind = "OBLIGATION" | "GIFT" | "ADVANCE";
 
@@ -60,6 +60,21 @@ type HoldingRow = {
   symbol: string | null;
   units: number;
   wallet: { id: string; name: string } | null;
+};
+
+type BillProvider = {
+  id: string;
+  name: string;
+  connection: string | null;
+  kindLabel: string;
+  prepaid: boolean;
+  advance: number;
+  /** YYYY-MM-DD */
+  validUntil: string | null;
+  validityDays: number | null;
+  lastRecharge: number | null;
+  canRecharge: boolean;
+  bills: Array<{ id: string; amount: number; billDate: string; dueDate: string; estimated: boolean }>;
 };
 
 export type AlertFormView = {
@@ -93,6 +108,12 @@ export type AlertFormView = {
       bill: { due: number; total: number | null; dueDate: string | null } | null;
     }>;
     canCardPay: boolean;
+    /** A bill or recharge: the Bills page's connections, and the one the alert most likely paid. */
+    bills: {
+      providers: BillProvider[];
+      suggested: { providerId: string; billId: string | null } | null;
+      confident: boolean;
+    } | null;
     suggestedContact: string | null;
     pair: { id: string; amount: number; label: string; accountKey: string | null } | null;
     /** A Coin mutual fund allotment. */
@@ -141,6 +162,13 @@ function money(n: number) {
 }
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/** `days` after a YYYY-MM-DD day. */
+function addDays(ymd: string, days: number) {
+  const d = new Date(`${ymd}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
 
 /** The same day next month, held to the month's last day (31 Jan → 28 Feb). */
 function monthOn(ymd: string) {
@@ -244,6 +272,14 @@ export function AlertRecordForm({
    * debit. null = the bill minus what the bank paid.
    */
   const [reward, setReward] = useState<string | null>(null);
+  /** A bill or recharge: the connection; the bill picked (null = the likeliest); a new bill's date. */
+  const [billProviderId, setBillProviderId] = useState("");
+  const [billPick, setBillPick] = useState<string | null>(null);
+  const [billDate, setBillDate] = useState("");
+  const [useAdvance, setUseAdvance] = useState(true);
+  /** A recharge: the plan's days (null = the connection's usual), and whether they add onto what's left. */
+  const [validityDays, setValidityDays] = useState<string | null>(null);
+  const [extendPlan, setExtendPlan] = useState(true);
   const [closePair, setClosePair] = useState(true);
   const [contactId, setContactId] = useState("");
   const [purpose, setPurpose] = useState<Purpose | "">("");
@@ -297,6 +333,13 @@ export function AlertRecordForm({
       setOther(v.record.suggestedTarget ?? "");
       setCardId(v.record.cards.length === 1 ? v.record.cards[0].id : "");
       setReward(null);
+      const util = v.record.bills;
+      setBillProviderId(util?.suggested?.providerId ?? (util?.providers.length === 1 ? util.providers[0].id : ""));
+      setBillPick(util?.suggested?.billId ?? null);
+      setBillDate("");
+      setUseAdvance(true);
+      setValidityDays(null);
+      setExtendPlan(true);
       setContactId(v.record.suggestedContact ?? "");
       setPurpose(v.record.suggestedContact ? purposeFor(v, v.record.suggestedContact) : "");
       setCategoryId(v.prefill.categoryId ?? "");
@@ -432,6 +475,49 @@ export function AlertRecordForm({
   const billGap = bill && amtNum > 0 ? round2(Math.max(0, bill.due - amtNum)) : 0;
   const rewardNum = reward === null ? billGap : round2(Math.max(0, Number(reward) || 0));
   const cleared = round2(amtNum + rewardNum);
+  // A bill or recharge: the connection, the bill it pays (the one for this
+  // amount, else the first due, else a new one) or the plan's new validity.
+  const utility = view.record.bills;
+  const conn = kind === "bill" ? (utility?.providers.find((p) => p.id === billProviderId) ?? null) : null;
+  const unpaid = conn && !conn.prepaid ? conn.bills : [];
+  const likelyBill = unpaid.find((b) => Math.abs(b.amount - amtNum) < 0.005) ?? unpaid[0] ?? null;
+  const billKey =
+    conn && !conn.prepaid
+      ? billPick === "new" || unpaid.some((b) => b.id === billPick)
+        ? billPick!
+        : (likelyBill?.id ?? "new")
+      : "";
+  const paysBill = unpaid.find((b) => b.id === billKey) ?? null;
+  // Short of the bill (> 0) or over it (< 0) — an estimate takes what was paid.
+  const billDiff = paysBill && !paysBill.estimated && amtNum > 0 ? round2(paysBill.amount - amtNum) : 0;
+  const advanceCover = conn && billDiff > 0.005 && conn.advance > 0.005 ? round2(Math.min(conn.advance, billDiff)) : 0;
+  const newBillDate = billDate || date;
+  const daysText = validityDays ?? (conn?.validityDays != null ? String(conn.validityDays) : "");
+  const daysNum = Number(daysText);
+  const planLive = !!conn?.prepaid && !!conn.validUntil && !!date && conn.validUntil > date;
+  const newExpiry =
+    conn?.prepaid && Number.isInteger(daysNum) && daysNum > 0 && date
+      ? addDays(planLive && extendPlan ? conn.validUntil! : date, daysNum)
+      : null;
+  const providerOptions: NativeSelectOption[] = (utility?.providers ?? []).map((p) => ({
+    value: p.id,
+    label: `${p.name}${p.connection ? ` · ${p.connection}` : ""}`,
+    hint: p.prepaid
+      ? `${p.kindLabel} · ${p.validUntil ? `${date && p.validUntil < date ? "ran out" : "valid till"} ${shortDay(p.validUntil)}` : "prepaid"}`
+      : `${p.kindLabel} · ${
+          p.bills.length
+            ? `${p.bills.length > 1 ? `${p.bills.length} bills · ` : ""}${money(p.bills[0].amount)} due ${shortDay(p.bills[0].dueDate)}`
+            : "no bill due"
+        }`,
+  }));
+  const billOptions: NativeSelectOption[] = [
+    ...unpaid.map((b) => ({
+      value: b.id,
+      label: `${money(b.amount)}${b.estimated ? " (estimate)" : ""} · due ${shortDay(b.dueDate)}`,
+      hint: `billed ${shortDay(b.billDate)}`,
+    })),
+    { value: "new", label: "＋ A new bill", hint: "not on the Bills page yet" },
+  ];
   const inv = view.record.invest;
   const buy = view.record.buy;
   const holdingRows = inv ? inv.holdings : (buy?.holdings ?? []);
@@ -540,6 +626,9 @@ export function AlertRecordForm({
           ? [{ key: "card" as Kind, label: "Card bill payment", hint: "Pays a credit card's statement" }]
           : []),
         ...(buy && !isIncome ? [{ key: "invest" as Kind, label: "Investment", hint: "Stocks or funds bought" }] : []),
+        ...(utility?.providers.length && !isIncome
+          ? [{ key: "bill" as Kind, label: "Bill or recharge", hint: "Pays a bill or recharges a plan" }]
+          : []),
       ];
 
   async function submit(action: "record" | "skip") {
@@ -554,6 +643,17 @@ export function AlertRecordForm({
         return setError(isIncome ? "Pick the account the money came from." : "Pick the account the money went to.");
       }
       if (kind === "card" && !cardId) return setError("Pick the credit card you paid.");
+      if (kind === "bill") {
+        if (!conn) return setError("Pick the connection this paid.");
+        if (conn.prepaid) {
+          if (!conn.canRecharge) return setError("Only the connection's owner or an admin can recharge it.");
+          if (!(Number.isInteger(daysNum) && daysNum > 0 && daysNum <= 3650)) {
+            return setError("Enter how many days the plan is valid for.");
+          }
+        } else if (billKey === "new" && newBillDate > date) {
+          return setError("The bill date can't be after the day it was paid.");
+        }
+      }
       if (kind === "contact") {
         if (!contactId) return setError(isIncome ? "Pick who sent it." : "Pick who you sent it to.");
         if (!purpose) return setError("Say what this money is.");
@@ -602,6 +702,18 @@ export function AlertRecordForm({
                 : { categoryId: null, splits: [] }),
               ...(kind === "transfer" ? { other, ...(pairFits && closePair ? { closePairId: pair!.id } : {}) } : {}),
               ...(kind === "card" ? { cardId, ...(rewardNum > 0 ? { reward: rewardNum } : {}) } : {}),
+              ...(kind === "bill" && conn
+                ? {
+                    bill: conn.prepaid
+                      ? { providerId: conn.id, validityDays: daysNum, extendFromCurrent: extendPlan }
+                      : {
+                          providerId: conn.id,
+                          billId: billKey,
+                          ...(billKey === "new" ? { billDate: newBillDate } : {}),
+                          ...(advanceCover > 0 ? { useAdvance } : {}),
+                        },
+                  }
+                : {}),
               ...(kind === "contact"
                 ? { contactId, purpose, ...(needsLeftover && leftoverKind ? { leftover: leftoverKind } : {}) }
                 : {}),
@@ -1130,6 +1242,137 @@ export function AlertRecordForm({
         </>
       )}
 
+      {kind === "bill" && (
+        <div className="space-y-3">
+          <label className="block">
+            <span className="text-xs font-medium">Connection</span>
+            <div className="mt-1">
+              <NativeSelect
+                value={billProviderId}
+                onChange={(v) => {
+                  setBillProviderId(v);
+                  setBillPick(null);
+                  setValidityDays(null);
+                }}
+                options={providerOptions}
+                placeholder="Pick the bill or plan this paid"
+                searchable={providerOptions.length > 6}
+                searchPlaceholder="Search connections…"
+              />
+            </div>
+            {!conn && (
+              <span className="mt-1 block text-[11px] text-muted-foreground">
+                The connections on the Bills page. Not there? Add it on the Bills page, or record this as an expense.
+              </span>
+            )}
+          </label>
+
+          {conn && !conn.prepaid && (
+            <div className="space-y-2 rounded-xl border bg-muted/30 p-3">
+              <label className="block">
+                <span className="text-xs font-medium">Bill paid</span>
+                <div className="mt-1">
+                  <NativeSelect value={billKey} onChange={setBillPick} options={billOptions} placeholder="Pick the bill" />
+                </div>
+              </label>
+              {billKey === "new" ? (
+                <>
+                  <label className="block">
+                    <span className="text-xs font-medium">Bill date</span>
+                    <DateInput value={newBillDate} onChange={(e) => setBillDate(e.target.value)} />
+                  </label>
+                  <p className="text-[11px] text-muted-foreground">
+                    {unpaid.length ? "" : `No unpaid bill on ${conn.name}. `}Adds a{" "}
+                    <span className="font-medium text-foreground">{money(amtNum)}</span> bill and marks it paid — meter
+                    readings and the bill itself can go on it later from the Bills page.
+                  </p>
+                </>
+              ) : paysBill?.estimated ? (
+                <p className="text-[11px] text-muted-foreground">
+                  This bill was an estimate of {money(paysBill.amount)} — it becomes{" "}
+                  <span className="font-medium text-foreground">{money(amtNum)}</span>, what was paid, and is marked paid.
+                </p>
+              ) : paysBill && billDiff > 0.005 ? (
+                <div className="space-y-1.5 text-[11px] text-muted-foreground">
+                  {advanceCover > 0 && (
+                    <label className="flex items-start gap-2 text-sm text-foreground">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 h-4 w-4 accent-[var(--primary)]"
+                        checked={useAdvance}
+                        onChange={(e) => setUseAdvance(e.target.checked)}
+                      />
+                      <span>
+                        The other {money(advanceCover)} came from the advance{" "}
+                        <span className="text-muted-foreground">({money(conn.advance)} held with {conn.name})</span>
+                      </span>
+                    </label>
+                  )}
+                  <p>
+                    {advanceCover > 0 && useAdvance
+                      ? `Marks the ${money(paysBill.amount)} bill paid — ${money(amtNum)} from this account + ${money(advanceCover)} from the advance.`
+                      : `${money(billDiff)} less than the ${money(paysBill.amount)} bill — an offer or cashback on the payment? The bill is marked paid all the same, for the ${money(amtNum)} that left the account.`}
+                  </p>
+                </div>
+              ) : paysBill && billDiff < -0.005 ? (
+                <p className="text-[11px] text-muted-foreground">
+                  {money(-billDiff)} more than the {money(paysBill.amount)} bill — a late fee or charges, recorded with it. The bill is
+                  marked paid.
+                </p>
+              ) : paysBill ? (
+                <p className="text-[11px] text-muted-foreground">
+                  Marks the {money(paysBill.amount)} bill due {dayLabel(paysBill.dueDate)} paid, as Pay on the Bills page does.
+                </p>
+              ) : null}
+            </div>
+          )}
+
+          {conn?.prepaid && (
+            <div className="space-y-2 rounded-xl border bg-muted/30 p-3">
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <span className="text-xs font-medium">Valid for</span>
+                <Input
+                  inputMode="numeric"
+                  value={daysText}
+                  onChange={(e) => setValidityDays(e.target.value.replace(/\D/g, "").slice(0, 4))}
+                  className="h-8 w-20 text-center"
+                  placeholder="28"
+                  aria-label="Plan validity in days"
+                />
+                <span className="text-xs text-muted-foreground">days</span>
+              </div>
+              {planLive && (
+                <label className="flex items-start gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 h-4 w-4 accent-[var(--primary)]"
+                    checked={extendPlan}
+                    onChange={(e) => setExtendPlan(e.target.checked)}
+                  />
+                  <span>Add onto the current plan — it&apos;s valid till {dayLabel(conn.validUntil!)}</span>
+                </label>
+              )}
+              <p className="text-[11px] text-muted-foreground">
+                {newExpiry ? (
+                  <>
+                    Valid till <span className="font-medium text-foreground">{dayLabel(newExpiry)}</span> — you&apos;re reminded
+                    before it runs out.
+                  </>
+                ) : (
+                  "Enter the plan's validity to move its expiry on."
+                )}
+                {conn.lastRecharge != null && Math.abs(conn.lastRecharge - amtNum) > 0.005
+                  ? ` The last recharge was ${money(conn.lastRecharge)}.`
+                  : ""}
+              </p>
+              {!conn.canRecharge && (
+                <p className="text-[11px] text-destructive">Only the connection&apos;s owner or an admin can recharge it.</p>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {kind === "expense" && (
         <div className="block">
           <span className="text-xs font-medium">Category</span>
@@ -1205,6 +1448,8 @@ export function AlertRecordForm({
           placeholder={
             kind === "invest"
               ? "Optional — e.g. November SIP"
+              : kind === "bill"
+                ? "Optional"
               : kind === "contact"
                 ? "e.g. Rent share, hand loan"
                 : kind !== "expense"
@@ -1263,6 +1508,10 @@ export function AlertRecordForm({
                 : "Save transfer"
               : kind === "card"
                 ? "Save card payment"
+                : kind === "bill"
+                  ? conn?.prepaid
+                    ? "Save recharge"
+                    : "Save bill payment"
                 : kind === "invest"
                   ? "Save purchase"
                 : kind === "contact"

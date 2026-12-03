@@ -20,9 +20,11 @@ import {
   MemberChargeStatus,
   MemberChargeType,
   type Prisma,
+  ReminderKind,
 } from "@/generated/prisma/client";
 import {
   canAccessRecord,
+  canModifyRecord,
   checkRoutePermission,
   mergeWithDefaults,
   visibilityFilter,
@@ -56,6 +58,12 @@ import { loadAmfiSchemes } from "@/lib/amfi";
 import { assertWalletCanPay, loadBrokerageForHolding } from "@/lib/brokerage-wallet";
 import { findPairs, hintFromPayee, nameWords, walletPhrase, type HintKind, type InsightAlert, type Pair } from "./insights";
 import { SKIP_REASONS, type SkipReason } from "./labels";
+import { billFormView } from "./bills";
+import { UtilityPayError, writeBillPayment, writeRecharge } from "@/lib/utility-payments";
+import { computeDueDate, computeRechargeExpiry, derivedBillPeriod, formatBillDate } from "@/lib/bill-schedule";
+import { resolveUtilityCategoryId } from "@/lib/utility-category";
+import { anchorCursorToBill } from "@/lib/utility-cycle";
+import { ADVANCE_NONNEG_MESSAGE, isAdvanceNonNegViolation } from "@/lib/utility-advance-guard";
 import * as tg from "./telegram";
 import { transferCreateSchema } from "@/lib/validators-domain";
 import { createTransfer, TransferError } from "@/lib/transfer-service";
@@ -1202,7 +1210,7 @@ export async function formView(conn: Conn, alertId: string) {
   const fund = fundDetails(a.details);
   const canBuy = type === "EXPENSE" && !fund && checkRoutePermission(actor.session, "investments", "write").allowed;
   const canCardPay = type === "EXPENSE" && !a.cardId && !fund;
-  const [invest, vehicleRows, buyHoldings, bills] = await Promise.all([
+  const [invest, vehicleRows, buyHoldings, bills, utility] = await Promise.all([
     fund ? fundFormView(conn, actor, a, fund) : null,
     // The vehicles a vehicle expense can be tagged to — the transaction
     // dialog's list, for whoever may see the Vehicles page.
@@ -1219,16 +1227,31 @@ export async function formView(conn: Conn, alertId: string) {
     // A card bill payment: each card's current bill, so the form can show
     // it and take what the bank didn't pay as points / cashback.
     canCardPay ? creditCardBills(funding) : ({} as Awaited<ReturnType<typeof creditCardBills>>),
+    // A bill or recharge: the Bills page's connections, and which one the
+    // payee and the amount point at.
+    type === "EXPENSE" && !fund && a.amount != null
+      ? billFormView(actor, { counterparty: a.counterparty, amount: Number(a.amount) })
+      : null,
   ]);
+  // A bill or recharge when the payee names one of the Bills page's
+  // connections — ahead of the payment rail's own hint ("BILLDESK TNEB"
+  // would read as a card bill) — or reads like a bill and the amount is a
+  // connection's unpaid bill or usual recharge. The amount alone is a guess.
+  const billFirst = !!utility?.suggested && utility.confident;
+  const billLikely = !!utility?.suggested && insight.hint === "bill";
   const defaultKind = fund
     ? "invest"
-    : insight.hint === "card" && type === "EXPENSE" && !a.cardId
-      ? "card"
-      : transferLike
-        ? "transfer"
-        : known(lastContact) || byName
-          ? "contact"
-          : "expense";
+    : billFirst
+      ? "bill"
+      : insight.hint === "card" && type === "EXPENSE" && !a.cardId
+        ? "card"
+        : transferLike
+          ? "transfer"
+          : billLikely
+            ? "bill"
+            : known(lastContact) || byName
+              ? "contact"
+              : "expense";
   return {
     record: {
       defaultKind,
@@ -1244,6 +1267,8 @@ export async function formView(conn: Conn, alertId: string) {
           bill: bills[c.id] ?? null,
         })),
       canCardPay,
+      /** A bill or recharge: the connections it can pay (null when Bills is off-limits or empty). */
+      bills: utility,
       suggestedContact,
       /** A Coin allotment: what was bought, and where it can go. */
       invest,
@@ -1324,7 +1349,7 @@ export type FormSubmit =
        * from another of the user's accounts, a credit card bill, or money
        * sent to or received from a contact.
        */
-      kind?: "expense" | "transfer" | "card" | "contact" | "invest";
+      kind?: "expense" | "transfer" | "card" | "contact" | "invest" | "bill";
       /** Contact: who the money went to or came from. */
       contactId?: string;
       /**
@@ -1364,6 +1389,20 @@ export type FormSubmit =
        * bank's debit stays the alert's amount; the card is credited both.
        */
       reward?: number;
+      /**
+       * A bill or recharge: the connection; for a postpaid one the unpaid
+       * bill it pays ("new" adds the bill, dated `billDate`) and whether the
+       * advance pays what the debit didn't; for a prepaid one the plan's
+       * validity and whether it adds onto what's left.
+       */
+      bill?: {
+        providerId: string;
+        billId?: string;
+        billDate?: string;
+        useAdvance?: boolean;
+        validityDays?: number;
+        extendFromCurrent?: boolean;
+      };
       /** The paired alert on the other side, closed with this one. */
       closePairId?: string;
       /** Edited in the form; the alert's own amount and date when left out. */
@@ -1453,6 +1492,9 @@ export async function formSubmit(conn: Conn, alertId: string, body: FormSubmit):
   }
   if (fundDetails(prep.alert.details)) {
     return recordFundBuy(conn, prep, body, date);
+  }
+  if (body.kind === "bill") {
+    return recordBill(conn, prep, body, date);
   }
   if (body.kind === "invest") {
     return recordDebitBuy(conn, prep, body, date);
@@ -2113,6 +2155,186 @@ async function recordTransfer(
   const message = `Recorded as a ${what}${reward > 0 ? ` · ${inr(reward)} from points / cashback` : ""}${
     pairId ? " · both alerts closed" : ""
   }`;
+  if (conn.telegramChatId) {
+    await tg
+      .sendMessage(conn.telegramChatId, `✅ ${esc(message)} · ${inr(prep.amount)}`, {
+        replyTo: alert.telegramMessageId ?? undefined,
+      })
+      .catch((e) => console.warn("[bank-alerts] confirmation failed", e));
+  }
+  return { status: "RECORDED", message };
+}
+
+/**
+ * Record a debit as a utility bill paid or a prepaid connection recharged —
+ * what Pay and Recharge on the Bills page do, through the same writes:
+ *
+ *  - postpaid: the unpaid bill picked is marked paid with this transaction
+ *    ("new" adds the bill first, for the amount paid). An estimated bill
+ *    takes the amount paid as its real amount; when the debit is short of
+ *    the bill the provider's advance can pay the rest.
+ *  - prepaid: the plan's validity moves on by the days given (onto what's
+ *    left, unless told otherwise) and its expiry reminder with it.
+ *
+ * The alert links to the transaction and closes in the same database
+ * transaction.
+ */
+async function recordBill(
+  conn: Conn,
+  prep: Prepared,
+  body: RecordBody,
+  date: Date | undefined,
+): Promise<{ status: string; message: string }> {
+  const { actor, alert } = prep;
+  if (prep.type !== "EXPENSE") throw new FormError("Only money going out pays a bill or a recharge.");
+  if (!checkRoutePermission(actor.session, "bills", "write").allowed) {
+    throw new FormError("You don't have access to Bills in this workspace.", 403);
+  }
+  const pick = body.bill;
+  if (!pick?.providerId) throw new FormError("Pick the connection this paid.");
+  const provider = await prisma.utilityProvider.findUnique({ where: { id: pick.providerId } });
+  const { ownOnly } = checkRoutePermission(actor.session, "bills", "read");
+  if (
+    !provider ||
+    provider.workspaceId !== actor.workspaceId ||
+    provider.status !== "ACTIVE" ||
+    (ownOnly && !canAccessRecord(actor.session, provider))
+  ) {
+    throw new FormError("Pick the connection this paid.");
+  }
+  const accountId = prep.accountId;
+  if (!accountId) throw new FormError("Pick the account for this alert first.");
+  const short = await shortfall(accountId, prep.amount);
+  if (short) throw new FormError(short);
+
+  const paidOn = date ?? alertDate(alert);
+  const cardId = alert.cardId;
+  const categoryId = await resolveUtilityCategoryId(actor.workspaceId, provider.kind);
+  const description = body.description.trim() || null;
+  const now = new Date();
+  const claim = async (tx: Prisma.TransactionClient, transactionId: string) => {
+    const claimed = await tx.bankAlert.updateMany({
+      where: { id: alert.id, status: BankAlertStatus.PENDING },
+      data: { status: BankAlertStatus.RECORDED, transactionId, resolvedAt: now, note: null },
+    });
+    if (claimed.count !== 1) throw new ReplyError("This alert has already been handled.");
+  };
+
+  let message: string;
+  try {
+    if (provider.prepaid) {
+      if (!canModifyRecord(actor.session, provider)) {
+        throw new FormError("Only the connection's owner or an admin can recharge it.", 403);
+      }
+      const days = pick.validityDays;
+      if (!days || !Number.isInteger(days) || days < 1 || days > 3650) {
+        throw new FormError("Enter how many days the plan is valid for.");
+      }
+      const validUntil = computeRechargeExpiry({
+        paidOn,
+        validityDays: days,
+        currentValidUntil: provider.validUntil,
+        extendFromCurrent: pick.extendFromCurrent ?? true,
+      });
+      await prisma.$transaction(async (tx) => {
+        const r = await writeRecharge(tx, {
+          workspaceId: actor.workspaceId,
+          userId: actor.userId,
+          provider,
+          amount: prep.amount,
+          validUntil,
+          validityDays: days,
+          paidOn,
+          accountId,
+          cardId,
+          categoryId,
+          description,
+        });
+        await claim(tx, r.transactionId);
+      });
+      message = `Recorded as a ${provider.providerName} recharge · valid till ${formatBillDate(validUntil)}`;
+    } else {
+      let advanceUsed = 0;
+      let billNote = "";
+      await prisma.$transaction(async (tx) => {
+        let bill: { id: string; billDate: Date; dueDate: Date; periodFrom: Date | null; periodTo: Date | null };
+        if (!pick.billId || pick.billId === "new") {
+          // Not on the Bills page yet: add it for what was paid, as Add bill would.
+          const billDate = pick.billDate ? ymdToDate(pick.billDate) : paidOn;
+          if (Number.isNaN(billDate.getTime()) || (pick.billDate && billDate.toISOString().slice(0, 10) !== pick.billDate)) {
+            throw new FormError("Pick a valid bill date.");
+          }
+          if (billDate > paidOn) throw new FormError("The bill date can't be after the day it was paid.");
+          const dueDate = computeDueDate(billDate, provider);
+          const period = derivedBillPeriod(billDate, provider.billingCycle);
+          bill = await tx.utilityBill.create({
+            data: {
+              workspaceId: actor.workspaceId,
+              providerId: provider.id,
+              billDate,
+              dueDate,
+              periodFrom: period.from,
+              periodTo: period.to,
+              billAmount: prep.amount,
+            },
+          });
+          await tx.investmentReminder.create({
+            data: {
+              workspaceId: actor.workspaceId,
+              utilityBillId: bill.id,
+              kind: ReminderKind.UTILITY_BILL_DUE,
+              dueDate,
+              amount: prep.amount,
+            },
+          });
+          await anchorCursorToBill(tx, provider, billDate);
+          billNote = "bill added and paid";
+        } else {
+          const found = await tx.utilityBill.findUnique({ where: { id: pick.billId } });
+          if (!found || found.providerId !== provider.id) throw new FormError("Pick the bill this paid.");
+          if (found.paidAt) throw new FormError("That bill is already paid — pick another, or add a new one.", 409);
+          bill = found;
+          const billAmount = Number(found.billAmount);
+          if (found.estimated) {
+            // A guessed amount: what was paid is the real bill.
+            await tx.utilityBill.update({ where: { id: found.id }, data: { billAmount: prep.amount, estimated: false } });
+            await tx.investmentReminder.updateMany({
+              where: { utilityBillId: found.id, status: "UPCOMING" },
+              data: { amount: prep.amount },
+            });
+            await anchorCursorToBill(tx, provider, found.billDate);
+          } else if (pick.useAdvance && billAmount - prep.amount > 0.005) {
+            advanceUsed = round2(Math.min(Number(provider.advanceBalance), billAmount - prep.amount));
+          }
+          billNote = `bill due ${formatBillDate(found.dueDate)} paid`;
+        }
+        const r = await writeBillPayment(tx, {
+          workspaceId: actor.workspaceId,
+          userId: actor.userId,
+          provider,
+          bill,
+          cashAmount: prep.amount,
+          advanceApplied: advanceUsed,
+          paidOn,
+          accountId,
+          cardId,
+          categoryId,
+          description,
+        });
+        await claim(tx, r.transactionId);
+      });
+      message = `Recorded as the ${provider.providerName} ${billNote}${
+        advanceUsed > 0 ? ` · ${inr(advanceUsed)} from the advance` : ""
+      }`;
+    }
+  } catch (e) {
+    if (e instanceof ReplyError) throw new FormError(e.plain ?? e.message, 409);
+    if (e instanceof UtilityPayError) throw new FormError(e.message, 409);
+    if (isAdvanceNonNegViolation(e)) throw new FormError(ADVANCE_NONNEG_MESSAGE, 409);
+    throw e;
+  }
+
+  await pushAlert(alert.id).catch((e) => console.warn("[bank-alerts] refresh failed", e));
   if (conn.telegramChatId) {
     await tg
       .sendMessage(conn.telegramChatId, `✅ ${esc(message)} · ${inr(prep.amount)}`, {

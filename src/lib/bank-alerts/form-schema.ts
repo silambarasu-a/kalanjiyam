@@ -6,7 +6,7 @@ export const formSubmitSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("record"),
     source: z.string().regex(/^(account|card):[0-9a-f-]{36}$/, "Pick an account or card"),
-    kind: z.enum(["expense", "transfer", "card", "contact", "invest"]).optional(),
+    kind: z.enum(["expense", "transfer", "card", "contact", "invest", "bill"]).optional(),
     contactId: z.string().uuid("Pick the contact").optional(),
     purpose: z.enum(["owed", "settle", "none"]).optional(),
     leftover: z.enum(["OBLIGATION", "GIFT", "ADVANCE"]).optional(),
@@ -30,6 +30,17 @@ export const formSubmitSchema = z.discriminatedUnion("action", [
     cardId: z.string().uuid("Pick the credit card you paid").optional(),
     /** Card payment: points / cashback that paid part of the bill on top of the bank's debit. */
     reward: z.number().finite().nonnegative().max(1e9).optional(),
+    /** A bill or recharge: the connection, and the bill paid or the plan's validity. */
+    bill: z
+      .object({
+        providerId: z.string().uuid("Pick the connection this paid"),
+        billId: z.union([z.literal("new"), z.string().uuid()]).optional(),
+        billDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Pick a valid bill date").optional(),
+        useAdvance: z.boolean().optional(),
+        validityDays: z.number().int("Enter the validity in whole days").min(1).max(3650).optional(),
+        extendFromCurrent: z.boolean().optional(),
+      })
+      .optional(),
     closePairId: z.string().uuid().optional(),
     amount: z.number().finite().positive("Enter an amount more than ₹0").max(1e10).optional(),
     date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Pick a valid date").optional(),

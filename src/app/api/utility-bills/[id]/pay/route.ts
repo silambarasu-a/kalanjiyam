@@ -6,21 +6,18 @@ import { utilityBillPaySchema } from "@/lib/validators-domain";
 import { canAccessRecord } from "@/lib/permissions";
 import { sendPaymentConfirmationEmail } from "@/lib/notifications-payment";
 import { resolveUtilityCategoryId } from "@/lib/utility-category";
-import { billDescription } from "@/lib/bill-schedule";
+import { UtilityPayError, writeBillPayment } from "@/lib/utility-payments";
 import {
   ADVANCE_NONNEG_MESSAGE,
   isAdvanceNonNegViolation,
 } from "@/lib/utility-advance-guard";
-import {
-  ReminderStatus,
-  TransactionKind,
-  TransactionType,
-  type UtilityBill,
-  type UtilityProvider,
-} from "@/generated/prisma/client";
+import type { UtilityBill, UtilityProvider } from "@/generated/prisma/client";
 
 function err(e: unknown) {
   if (e instanceof WorkspaceAccessError) {
+    return NextResponse.json({ error: e.message }, { status: e.status });
+  }
+  if (e instanceof UtilityPayError) {
     return NextResponse.json({ error: e.message }, { status: e.status });
   }
   if (isAdvanceNonNegViolation(e)) {
@@ -180,67 +177,24 @@ export async function POST(
     );
 
     const result = await prisma.$transaction(async (tx) => {
-      const txn = await tx.transaction.create({
-        data: {
-          workspaceId: ctx.workspaceId,
-          type: TransactionType.EXPENSE,
-          kind: TransactionKind.UTILITY_BILL,
-          amount: cashAmount,
-          description:
-            d.notes?.trim() ||
-            billDescription({
-              kind: provider.kind,
-              providerName: provider.providerName,
-              billDate: bill.billDate,
-              cycle: provider.billingCycle,
-              // The window the bill itself states, when recorded — the
-              // cycle-derived guess would misdescribe an off-cycle bill,
-              // and this string is permanent in the ledger.
-              period: bill,
-            }),
-          date: paidOn,
-          categoryId,
-          accountId: cashAmount > 0 ? resolvedAccountId : null,
-          cardId: cashAmount > 0 ? resolvedCardId : null,
-          utilityProviderId: provider.id,
-          utilityBillId: bill.id,
-          userId: ctx.userId,
-          createdByUserId: ctx.userId,
-        },
-      });
-      await tx.utilityBill.update({
-        where: { id: bill.id },
-        data: {
-          paidAt: paidOn,
-          paidTransactionId: txn.id,
-          advanceApplied,
-        },
-      });
-      // Read the post-update advance back inside the same transaction so
-      // the confirmation email shows the true remaining balance even
-      // under concurrent pays (read-then-display from the request-time
-      // snapshot would otherwise be stale).
-      let remainingAdvance = available;
-      if (advanceApplied > 0) {
-        const updated = await tx.utilityProvider.update({
-          where: { id: provider.id },
-          data: { advanceBalance: { decrement: advanceApplied } },
-          select: { advanceBalance: true },
-        });
-        remainingAdvance = Number(updated.advanceBalance);
-      }
-      await tx.investmentReminder.updateMany({
-        where: { utilityBillId: bill.id },
-        data: {
-          status: ReminderStatus.CONFIRMED,
-          confirmedTransactionId: txn.id,
-        },
+      const r = await writeBillPayment(tx, {
+        workspaceId: ctx.workspaceId,
+        userId: ctx.userId,
+        provider,
+        bill,
+        cashAmount,
+        advanceApplied,
+        paidOn,
+        accountId: resolvedAccountId,
+        cardId: resolvedCardId,
+        categoryId,
+        description: d.notes,
       });
       return {
-        transactionId: txn.id,
+        transactionId: r.transactionId,
         advanceApplied,
         cashAmount,
-        remainingAdvance,
+        remainingAdvance: r.remainingAdvance ?? available,
       };
     });
 
