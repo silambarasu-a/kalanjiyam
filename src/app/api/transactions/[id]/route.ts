@@ -173,7 +173,8 @@ export async function GET(
           select: {
             id: true,
             kind: true,
-            facilityName: true,
+            purpose: true,
+            hospital: { select: { id: true, name: true } },
             patientContact: { select: { id: true, name: true } },
           },
         },
@@ -224,7 +225,8 @@ export async function GET(
       medicalRecord: {
         id: string;
         kind: string;
-        facilityName: string;
+        purpose: string;
+        hospital: { id: string; name: string };
         patientContact: { id: string; name: string };
       } | null;
       transfer: {

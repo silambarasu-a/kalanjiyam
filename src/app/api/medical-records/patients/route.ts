@@ -23,7 +23,7 @@ type PatientSummary = {
    * Most recent record (visit or admission) for the person.
    */
   lastOccurredAt: string;
-  lastFacilityName: string;
+  lastHospitalName: string;
   /**
    * True while a hospitalization has no discharge date yet.
    */
@@ -43,6 +43,7 @@ export async function GET() {
         patientContact: {
           select: { id: true, name: true, relationship: true, favorite: true },
         },
+        hospital: { select: { name: true } },
         claim: { select: { status: true } },
       },
     });
@@ -58,7 +59,7 @@ export async function GET() {
           checkupCount: 0,
           hospitalizationCount: 0,
           lastOccurredAt: r.occurredAt.toISOString(),
-          lastFacilityName: r.facilityName,
+          lastHospitalName: r.hospital.name,
           ongoingHospitalization: false,
           openClaimCount: 0,
         };

@@ -138,7 +138,8 @@ export default function MemberLedgerDetail() {
     records: {
       id: string;
       kind: "CHECKUP" | "HOSPITALIZATION";
-      facilityName: string;
+      purpose: string;
+      hospital: { id: string; name: string };
       diagnosis: string | null;
       occurredAt: string;
       dischargedAt: string | null;
@@ -873,7 +874,9 @@ export default function MemberLedgerDetail() {
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <span className="font-medium truncate">{r.facilityName}</span>
+                        <span className="font-medium truncate">
+                          {r.purpose} · {r.hospital.name}
+                        </span>
                         <span className="rounded-full border px-2 py-0.5 text-[10px] uppercase tracking-wide text-muted-foreground">
                           {r.kind === "CHECKUP" ? "Checkup" : "Hospitalization"}
                         </span>

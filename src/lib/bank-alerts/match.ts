@@ -69,6 +69,22 @@ const SYNONYMS: Record<string, string> = {
   recharge: "mobile phone",
   tablets: "medicines pharmacy",
   medicine: "medicines pharmacy",
+  pharmacy: "medicines pharmacy",
+  medicals: "medicines pharmacy",
+  chemist: "medicines pharmacy",
+  hospital: "hospital",
+  hospitals: "hospital",
+  clinic: "hospital",
+  healthcare: "hospital",
+  nursing: "hospital",
+  lab: "diagnostic lab",
+  labs: "diagnostic lab",
+  diagnostics: "diagnostic lab",
+  scans: "diagnostic lab",
+  dental: "dental",
+  dentist: "dental",
+  opticals: "vision eyewear",
+  optical: "vision eyewear",
   tea: "cafe snacks",
   coffee: "cafe snacks",
   snacks: "cafe snacks",
@@ -160,7 +176,8 @@ export function matchCategory(title: string, rows: CategoryRow[]): CategoryMatch
  */
 export function categoryFromPayee(payee: string | null, rows: CategoryRow[]): CategoryRow | null {
   if (!payee) return null;
-  for (const word of norm(payee).split(" ")) {
+  // "HEALTH CARE" is one word of meaning split in two.
+  for (const word of norm(payee).replace(/\bhealth ?care\b/g, "healthcare").split(" ")) {
     if (!SYNONYMS[word]) continue;
     const m = matchCategory(word, rows);
     if (m.kind === "MATCH") return m.category;

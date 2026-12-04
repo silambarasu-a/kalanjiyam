@@ -4,8 +4,10 @@ import {
   requireWorkspace,
   WorkspaceAccessError,
   assertWorkspaceContact,
+  assertWorkspaceRecords,
 } from "@/lib/workspace";
 import { medicalRecordUpdateSchema } from "@/lib/validators-domain";
+import { findOrCreateHospital } from "@/lib/medical-server";
 
 function err(e: unknown) {
   if (e instanceof WorkspaceAccessError) {
@@ -25,6 +27,7 @@ export async function GET(
     const r = await prisma.medicalRecord.findUnique({
       where: { id },
       include: {
+        hospital: { select: { id: true, name: true, kind: true, city: true } },
         patientContact: { select: { id: true, name: true, relationship: true } },
         claim: {
           select: {
@@ -69,7 +72,9 @@ export async function GET(
       record: {
         id: r.id,
         kind: r.kind,
-        facilityName: r.facilityName,
+        purpose: r.purpose,
+        hospitalId: r.hospitalId,
+        hospital: r.hospital,
         diagnosis: r.diagnosis,
         occurredAt: r.occurredAt.toISOString(),
         dischargedAt: r.dischargedAt?.toISOString() ?? null,
@@ -126,6 +131,9 @@ export async function PATCH(
     if (data.patientContactId) {
       await assertWorkspaceContact(ctx.workspaceId, data.patientContactId);
     }
+    await assertWorkspaceRecords(ctx.workspaceId, { hospital: data.hospitalId });
+    const hospitalId =
+      data.hospitalId ?? (data.hospital ? (await findOrCreateHospital(prisma, ctx.workspaceId, data.hospital)).id : existing.hospitalId);
     const kind = data.kind ?? existing.kind;
     const dischargedAt =
       data.dischargedAt !== undefined
@@ -138,11 +146,12 @@ export async function PATCH(
       data: {
         patientContactId: data.patientContactId ?? existing.patientContactId,
         kind,
-        facilityName: data.facilityName ?? existing.facilityName,
-        diagnosis: data.diagnosis ?? existing.diagnosis,
+        hospitalId,
+        purpose: data.purpose ?? existing.purpose,
+        diagnosis: data.diagnosis === undefined ? existing.diagnosis : data.diagnosis,
         occurredAt: data.occurredAt ? new Date(data.occurredAt) : existing.occurredAt,
         dischargedAt: kind === "CHECKUP" ? null : dischargedAt,
-        notes: data.notes ?? existing.notes,
+        notes: data.notes === undefined ? existing.notes : data.notes,
       },
     });
     return NextResponse.json({ id: updated.id });

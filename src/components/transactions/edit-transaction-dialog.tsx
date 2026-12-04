@@ -21,6 +21,8 @@ import { AttachmentList } from "@/components/attachments/attachment-list";
 import { CategoryCombobox } from "@/components/categories/category-combobox";
 import { fetcher } from "@/lib/swr-fetcher";
 import { inVehicleCategoryTree } from "@/lib/vehicle-category";
+import { inMedicalCategoryTree } from "@/lib/medical";
+import { EMPTY_MEDICAL_TAG, MedicalTagPicker, type MedicalTag } from "@/components/medical/medical-tag-picker";
 import {
   requestWithLockOverride,
   useLockOverride,
@@ -51,6 +53,9 @@ export type EditableTransaction = {
    */
   categoryName?: string | null;
   vehicleId?: string | null;
+  /** The medical visit the bill is filed under, and for a hospitalization its stage. */
+  medicalRecordId?: string | null;
+  hospitalizationStage?: "PRE" | "DURING" | "POST" | null;
   eventId?: string | null;
   // Fuel-fill fields — only surfaced when the row has any of them set.
   // Caller (transactions list) populates from the API response so
@@ -147,6 +152,10 @@ export function EditTransactionDialog({
     txType === "EXPENSE" && inVehicleCategoryTree(selectedCategory, categories);
   const isFuelCategory =
     selectedCategory?.name?.toLowerCase() === "fuel";
+  // Medical panel: when the row is already filed under a visit, or the
+  // category was just changed to a medical one.
+  const isMedicalCategory = txType === "EXPENSE" && inMedicalCategoryTree(selectedCategory, categories);
+  const [medicalTag, setMedicalTag] = useState<MedicalTag>(EMPTY_MEDICAL_TAG);
   // Vehicles list — fetched when the row is already tagged OR when the
   // user has selected a vehicle-related category (so the picker appears
   // immediately after the category change without waiting for the next
@@ -213,6 +222,11 @@ export function EditTransactionDialog({
     setDescription(transaction.description);
     setCategoryId(transaction.categoryId ?? "");
     setVehicleId(transaction.vehicleId ?? "");
+    setMedicalTag(
+      transaction.medicalRecordId
+        ? { recordId: transaction.medicalRecordId, kind: null, stage: transaction.hospitalizationStage ?? "DURING" }
+        : EMPTY_MEDICAL_TAG,
+    );
     setEventId(transaction.eventId ?? "");
     setFuelQuantity(
       transaction.fuelQuantity != null ? String(transaction.fuelQuantity) : "",
@@ -290,6 +304,14 @@ export function EditTransactionDialog({
         // vehicleId key, and omitting it would drop the pick.
         ...(transaction.vehicleId !== undefined || vehicleId
           ? { vehicleId: vehicleId || null }
+          : {}),
+        // Same for the medical visit: echoed when the row carried one or
+        // one was picked here; a cleared picker unfiles the bill.
+        ...(transaction.medicalRecordId !== undefined || medicalTag.recordId
+          ? {
+              medicalRecordId: medicalTag.recordId,
+              hospitalizationStage: medicalTag.recordId && medicalTag.kind === "HOSPITALIZATION" ? medicalTag.stage : null,
+            }
           : {}),
         eventId: eventId || null,
         ...(shouldWriteFuel
@@ -401,6 +423,14 @@ export function EditTransactionDialog({
                   />
                 </div>
               </div>
+            )}
+            {(transaction.medicalRecordId || isMedicalCategory) && (
+              <MedicalTagPicker
+                active
+                value={medicalTag}
+                onChange={setMedicalTag}
+                categoryName={selectedCategory?.name ?? null}
+              />
             )}
             {/* Vehicle picker: appears when the row is already tagged
                 OR when the selected category is vehicle-related. */}

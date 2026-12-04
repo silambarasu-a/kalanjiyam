@@ -60,6 +60,8 @@ type Txn = {
   refundForTransactionId: string | null;
   eventId: string | null;
   vehicleId: string | null;
+  medicalRecordId: string | null;
+  hospitalizationStage: "PRE" | "DURING" | "POST" | null;
   fuelQuantity: number | null;
   fuelUnit: string | null;
   fuelOdometer: number | null;
@@ -421,6 +423,8 @@ export default function TransactionsPage() {
                                   categoryId: t.category?.id ?? null,
                                   categoryName: t.category?.name ?? null,
                                   vehicleId: t.vehicleId,
+                                  medicalRecordId: t.medicalRecordId,
+                                  hospitalizationStage: t.hospitalizationStage,
                                   eventId: t.eventId ?? null,
                                   fuelQuantity: t.fuelQuantity,
                                   fuelUnit: t.fuelUnit,
@@ -570,6 +574,8 @@ export default function TransactionsPage() {
             categoryId: row.category?.id ?? null,
             categoryName: row.category?.name ?? null,
             vehicleId: row.vehicleId,
+            medicalRecordId: row.medicalRecordId,
+            hospitalizationStage: row.hospitalizationStage,
             eventId: row.eventId ?? null,
             fuelQuantity: row.fuelQuantity,
             fuelUnit: row.fuelUnit,

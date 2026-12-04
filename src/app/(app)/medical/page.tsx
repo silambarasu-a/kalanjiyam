@@ -2,8 +2,9 @@
 
 import { useState } from "react";
 import useSWR from "swr";
-import { Stethoscope, Plus, Star } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Building2, Stethoscope, Plus, Star } from "lucide-react";
+import Link from "next/link";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { NavigatingCard } from "@/components/ui/navigating-card";
 import { MedicalRecordDialog } from "@/components/medical/record-dialog";
 import { formatDate } from "@/lib/utils";
@@ -19,7 +20,7 @@ type PatientSummary = {
   checkupCount: number;
   hospitalizationCount: number;
   lastOccurredAt: string;
-  lastFacilityName: string;
+  lastHospitalName: string;
   ongoingHospitalization: boolean;
   openClaimCount: number;
 };
@@ -42,9 +43,14 @@ export default function MedicalPage() {
             bills. Open a person to see their full history.
           </p>
         </div>
-        <Button onClick={() => setOpen(true)} className="gap-2">
-          <Plus className="h-4 w-4" /> New record
-        </Button>
+        <div className="flex gap-2">
+          <Link href="/medical/hospitals" className={buttonVariants({ variant: "outline", className: "gap-2" })}>
+            <Building2 className="h-4 w-4" /> Hospitals
+          </Link>
+          <Button onClick={() => setOpen(true)} className="gap-2">
+            <Plus className="h-4 w-4" /> New record
+          </Button>
+        </div>
       </div>
 
       {isLoading && <p className="text-sm text-muted-foreground">Loading…</p>}
@@ -117,7 +123,7 @@ function PatientRow({ p }: { p: PatientSummary }) {
           </div>
           <div className="mt-1 text-xs text-muted-foreground">
             {counts}
-            {` · Last visit ${formatDate(p.lastOccurredAt)} at ${p.lastFacilityName}`}
+            {` · Last visit ${formatDate(p.lastOccurredAt)} at ${p.lastHospitalName}`}
           </div>
         </div>
       </div>

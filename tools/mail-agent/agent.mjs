@@ -15,6 +15,7 @@
  *   node agent.mjs                 one run (what launchd does)
  *   node agent.mjs --dry-run       list what would be posted; post nothing
  *   node agent.mjs --since 2d      also look back further on this run
+ *   node agent.mjs --verbose       name every message with what the server made of it
  *   node agent.mjs --repost        post the window again, remembered or not:
  *                                  the server answers "already seen" for what
  *                                  it has and re-reads an alert it had set
@@ -73,11 +74,12 @@ function log(...args) {
 }
 
 function parseArgs(argv) {
-  const out = { dryRun: false, since: null, repost: false };
+  const out = { dryRun: false, since: null, repost: false, verbose: false };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--dry-run") out.dryRun = true;
     else if (argv[i] === "--since") out.since = argv[++i];
     else if (argv[i] === "--repost") out.repost = true;
+    else if (argv[i] === "--verbose") out.verbose = true;
   }
   return out;
 }
@@ -218,10 +220,13 @@ async function main() {
     }));
     const results = await post(cfg, token, batch);
     const now = new Date().toISOString();
+    const subjects = new Map(batch.map((m) => [m.messageId, m.subject]));
     for (const r of results) {
       state.sent[r.messageId] = now;
       const key = r.reread ? `RE-READ→${r.status}` : r.status;
       counts[key] = (counts[key] ?? 0) + 1;
+      // Name what changed on the server, so a repair can be checked in Telegram.
+      if (args.verbose || r.reread || r.status === "UNPARSED") log(`  ${key}: ${subjects.get(r.messageId) ?? r.messageId}`);
     }
     // Save after every batch so a later failure doesn't re-post this one.
     await writeJson(STATE, state);

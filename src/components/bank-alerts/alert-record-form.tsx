@@ -38,6 +38,8 @@ import {
   type FundingSourceKind,
 } from "@/lib/funding-sources";
 import { inVehicleCategoryTree } from "@/lib/vehicle-category";
+import { inMedicalCategoryTree, purposeFromCategory, RECORD_KIND_LABEL, STAGE_LABEL, recordLabel, type HospitalizationStage, type MedicalRecordKind } from "@/lib/medical";
+import { HospitalSelect, NEW_HOSPITAL, PurposeSelect, type HospitalLite, type NewHospitalDraft } from "@/components/medical/pickers";
 import type { MfSearchResult, SymbolSearchResult } from "@/lib/market-search";
 import {
   NewHoldingPanel,
@@ -148,6 +150,23 @@ export type AlertFormView = {
     fuelType: string | null;
     active: boolean;
   }>;
+  /** A medical expense: the hospitals and visits a bill can be filed under (null when Medical is off-limits). */
+  medical: {
+    hospitals: HospitalLite[];
+    records: Array<{
+      id: string;
+      kind: MedicalRecordKind;
+      purpose: string;
+      hospitalId: string;
+      patientContactId: string;
+      occurredAt: string;
+      dischargedAt: string | null;
+    }>;
+    /** Whether a new visit (and hospital) can be added from the form. */
+    canAdd: boolean;
+    /** The hospital the payee names, if one does. */
+    suggestedHospitalId: string | null;
+  } | null;
 };
 
 const ALL_SOURCE_KINDS: FundingSourceKind[] = ["BANK", "WALLET", "CASH", "DEBIT", "CREDIT"];
@@ -295,6 +314,15 @@ export function AlertRecordForm({
   const [vehicleId, setVehicleId] = useState<string | null>(null);
   const [fuelQuantity, setFuelQuantity] = useState("");
   const [fuelOdometer, setFuelOdometer] = useState("");
+  /** A medical expense: the patient, the hospital (null = the one the payee names), the visit ("new" = add one). */
+  const [medPatient, setMedPatient] = useState("");
+  const [medHospital, setMedHospital] = useState<string | null>(null);
+  const [medHospitalDraft, setMedHospitalDraft] = useState<NewHospitalDraft>({ name: "", kind: null });
+  const [medRecord, setMedRecord] = useState<string | null>(null);
+  const [medKind, setMedKind] = useState<MedicalRecordKind>("CHECKUP");
+  const [medPurpose, setMedPurpose] = useState<string | null>(null);
+  const [medDate, setMedDate] = useState<string | null>(null);
+  const [medStage, setMedStage] = useState<HospitalizationStage>("DURING");
   const [categoryId, setCategoryId] = useState("");
   const [description, setDescription] = useState("");
   const [splits, setSplits] = useState<SplitDraft[]>([]);
@@ -609,6 +637,45 @@ export function AlertRecordForm({
     })),
   ];
 
+  // A medical expense files the bill under a patient's visit at a hospital,
+  // as the transaction dialog does — picked here, or added on the spot.
+  const med = view.medical;
+  const medicalMode = kind === "expense" && !isIncome && !!med && inMedicalCategoryTree(selectedCategory, view.categories);
+  const medHospitalPick = medHospital ?? med?.suggestedHospitalId ?? "";
+  const medNewHospital = medHospitalPick === NEW_HOSPITAL;
+  const medVisits =
+    medicalMode && medPatient && medHospitalPick && !medNewHospital
+      ? med!.records.filter((r) => r.patientContactId === medPatient && r.hospitalId === medHospitalPick)
+      : [];
+  // No visit on record at this hospital: the only choice is a new one.
+  const medRecordPick = medNewHospital ? "new" : (medRecord ?? (medVisits.length ? "" : "new"));
+  const medVisit = medVisits.find((r) => r.id === medRecordPick) ?? null;
+  const medPurposeShown = medPurpose ?? purposeFromCategory(selectedCategory?.name) ?? "";
+  const medDateShown = medDate ?? date;
+  const medVisitOptions: NativeSelectOption[] = [
+    ...medVisits.map((r) => ({
+      value: r.id,
+      label: recordLabel(r),
+      hint: r.kind === "HOSPITALIZATION" && !r.dischargedAt ? "ongoing" : undefined,
+    })),
+    ...(med?.canAdd ? [{ value: "new", label: "＋ A new visit" }] : []),
+  ];
+  const medHospitalName = medNewHospital
+    ? medHospitalDraft.name.trim()
+    : (med?.hospitals.find((h) => h.id === medHospitalPick)?.name ?? "");
+  /** Why the medical part can't be saved yet, when the patient is set. */
+  const medProblem = !medicalMode || !medPatient
+    ? null
+    : !medHospitalPick
+      ? "Pick the hospital"
+      : medNewHospital && !medHospitalDraft.name.trim()
+        ? "Name the hospital"
+        : medRecordPick === ""
+          ? "Pick the visit"
+          : medRecordPick === "new" && !medPurposeShown.trim()
+            ? "Say what the visit was for"
+            : null;
+
   const kinds: Array<{ key: Kind; label: string; hint: string }> = inv
     ? [{ key: "invest", label: "Mutual fund buy", hint: "Units into a holding" }]
     : [
@@ -670,6 +737,7 @@ export function AlertRecordForm({
         }
         if (buyWallet && !(costNum > 0)) return setError("Enter what the purchase cost.");
       }
+      if (medProblem) return setError(`${medProblem}, or clear the patient.`);
       if (short) return setError(short);
     }
     setBusy(true);
@@ -696,6 +764,25 @@ export function AlertRecordForm({
                           vehicleId: vehicle.id,
                           ...(fuelMode && Number(fuelQuantity) > 0 ? { fuelQuantity: Number(fuelQuantity) } : {}),
                           ...(fuelMode && fuelOdometer ? { fuelOdometer: Number(fuelOdometer) } : {}),
+                        }
+                      : {}),
+                    ...(medicalMode && medPatient
+                      ? {
+                          medical:
+                            medRecordPick === "new"
+                              ? {
+                                  stage: medKind === "HOSPITALIZATION" ? medStage : undefined,
+                                  new: {
+                                    patientContactId: medPatient,
+                                    ...(medNewHospital
+                                      ? { hospitalName: medHospitalDraft.name.trim(), hospitalKind: medHospitalDraft.kind ?? undefined }
+                                      : { hospitalId: medHospitalPick }),
+                                    kind: medKind,
+                                    purpose: medPurposeShown.trim(),
+                                    date: medDateShown,
+                                  },
+                                }
+                              : { recordId: medRecordPick, stage: medVisit?.kind === "HOSPITALIZATION" ? medStage : undefined },
                         }
                       : {}),
                   }
@@ -1435,6 +1522,112 @@ export function AlertRecordForm({
                 {vehicle.name} has no fuel type set — set it on the Vehicles page to record litres, kWh or kg.
               </p>
             )
+          )}
+        </div>
+      )}
+
+      {medicalMode && med && (
+        <div className="space-y-3 rounded-xl border bg-muted/30 p-3">
+          <div className="block">
+            <span className="text-xs font-medium">Patient</span>
+            <div className="mt-1">
+              <NativeSelect
+                value={medPatient}
+                onChange={(id) => {
+                  setMedPatient(id);
+                  setMedRecord(null);
+                }}
+                options={[
+                  { value: "", label: "Not a visit — just the expense" },
+                  ...view.contacts.map((c) => ({ value: c.id, label: c.name, favorite: c.favorite })),
+                ]}
+                placeholder="Who was treated?"
+                searchable={view.contacts.length > 6}
+                searchPlaceholder="Search people…"
+              />
+            </div>
+            <span className="mt-1 block text-[11px] text-muted-foreground">
+              {view.contacts.length === 0
+                ? "No contacts yet — add the patient on the Contacts page, then come back."
+                : "Files this bill under the patient's visit, so it adds up on the Medical page."}
+            </span>
+          </div>
+          {medPatient && (
+            <div className="block">
+              <span className="text-xs font-medium">Hospital</span>
+              <div className="mt-1">
+                <HospitalSelect
+                  hospitals={med.hospitals}
+                  value={medHospitalPick}
+                  onChange={(id) => {
+                    setMedHospital(id);
+                    setMedRecord(null);
+                  }}
+                  draft={medHospitalDraft}
+                  onDraftChange={setMedHospitalDraft}
+                />
+              </div>
+              {med.suggestedHospitalId && medHospitalPick === med.suggestedHospitalId && medHospital === null && (
+                <span className="mt-1 block text-[11px] text-muted-foreground">Picked from the payee&apos;s name.</span>
+              )}
+            </div>
+          )}
+          {medPatient && medHospitalPick && !medNewHospital && (
+            <div className="block">
+              <span className="text-xs font-medium">Visit</span>
+              <div className="mt-1">
+                <NativeSelect value={medRecordPick} onChange={setMedRecord} options={medVisitOptions} placeholder="Which visit?" />
+              </div>
+              {medVisits.length === 0 && (
+                <span className="mt-1 block text-[11px] text-muted-foreground">
+                  No visit at {medHospitalName || "this hospital"} on record yet{med.canAdd ? " — this adds one." : "."}
+                </span>
+              )}
+            </div>
+          )}
+          {medPatient && medHospitalPick && medRecordPick === "new" && med.canAdd && (
+            <div className="space-y-2">
+              <div className="grid grid-cols-2 gap-2">
+                {(Object.keys(RECORD_KIND_LABEL) as MedicalRecordKind[]).map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setMedKind(k)}
+                    className={`rounded-md border px-2 py-1.5 text-xs ${
+                      medKind === k ? "border-foreground/60 bg-muted/60 font-medium" : "text-muted-foreground hover:bg-muted/40"
+                    }`}
+                  >
+                    {RECORD_KIND_LABEL[k]}
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <label className="block">
+                  <span className="text-xs font-medium">What for?</span>
+                  <div className="mt-1">
+                    <PurposeSelect value={medPurposeShown} onChange={setMedPurpose} />
+                  </div>
+                </label>
+                <label className="block">
+                  <span className="text-xs font-medium">{medKind === "HOSPITALIZATION" ? "Admitted on" : "Visit date"}</span>
+                  <div className="mt-1">
+                    <Input type="date" value={medDateShown} onChange={(e) => setMedDate(e.target.value)} />
+                  </div>
+                </label>
+              </div>
+            </div>
+          )}
+          {medPatient && medHospitalPick && (medVisit?.kind === "HOSPITALIZATION" || (medRecordPick === "new" && medKind === "HOSPITALIZATION")) && (
+            <div className="block">
+              <span className="text-xs font-medium">Stage</span>
+              <div className="mt-1">
+                <NativeSelect
+                  value={medStage}
+                  onChange={(v) => setMedStage(v as HospitalizationStage)}
+                  options={(Object.keys(STAGE_LABEL) as HospitalizationStage[]).map((st) => ({ value: st, label: STAGE_LABEL[st] }))}
+                />
+              </div>
+            </div>
           )}
         </div>
       )}

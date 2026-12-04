@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { use, useEffect, useState } from "react";
+import { use, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import useSWR from "swr";
 import { ArrowLeft, Plus, Stethoscope, BedDouble } from "lucide-react";
@@ -15,7 +15,9 @@ import { fetcher } from "@/lib/swr-fetcher";
 type MedicalRecordRow = {
   id: string;
   kind: MedicalRecordKind;
-  facilityName: string;
+  purpose: string;
+  hospitalId: string;
+  hospital: { id: string; name: string; kind: string };
   diagnosis: string | null;
   occurredAt: string;
   dischargedAt: string | null;
@@ -40,7 +42,7 @@ export default function MedicalPersonPage({
   }>("/api/contacts", fetcher);
   const [open, setOpen] = useState(false);
 
-  const records = data?.records ?? [];
+  const records = useMemo(() => data?.records ?? [], [data]);
   const contact =
     contactsData?.members.find((m) => m.id === id) ??
     records[0]?.patientContact ??
@@ -67,6 +69,16 @@ export default function MedicalPersonPage({
 
   const checkups = records.filter((r) => r.kind === "CHECKUP").length;
   const hospitalizations = records.length - checkups;
+  // Patient → hospital → visits: each hospital a section, newest visit first.
+  const byHospital = useMemo(() => {
+    const m = new Map<string, { hospital: MedicalRecordRow["hospital"]; rows: MedicalRecordRow[] }>();
+    for (const r of records) {
+      const g = m.get(r.hospitalId) ?? { hospital: r.hospital, rows: [] };
+      g.rows.push(r);
+      m.set(r.hospitalId, g);
+    }
+    return [...m.values()];
+  }, [records]);
 
   // Covers initial load, waiting on contact resolution, probing a legacy
   // id, and the redirect itself — avoids flashing a phantom person page.
@@ -129,13 +141,23 @@ export default function MedicalPersonPage({
         </p>
       )}
 
-      {records.length > 0 && (
-        <div className="rounded-lg border bg-card divide-y">
-          {records.map((r) => (
-            <RecordRow key={r.id} r={r} />
-          ))}
+      {byHospital.map((g) => (
+        <div key={g.hospital.id} className="space-y-2">
+          <h2 className="text-sm font-medium">
+            <Link href={`/medical/hospitals/${g.hospital.id}`} className="hover:underline">
+              {g.hospital.name}
+            </Link>
+            <span className="ml-2 text-xs font-normal text-muted-foreground">
+              {g.rows.length} visit{g.rows.length === 1 ? "" : "s"}
+            </span>
+          </h2>
+          <div className="rounded-lg border bg-card divide-y">
+            {g.rows.map((r) => (
+              <RecordRow key={r.id} r={r} />
+            ))}
+          </div>
         </div>
-      )}
+      ))}
 
       <MedicalRecordDialog
         open={open}
@@ -153,13 +175,13 @@ function RecordRow({ r }: { r: MedicalRecordRow }) {
     <NavigatingCard
       href={`/medical/records/${r.id}`}
       className="flex items-start justify-between gap-3 p-4 hover:bg-muted/40"
-      ariaLabel={`Open ${KIND_LABEL[r.kind].toLowerCase()} at ${r.facilityName}`}
+      ariaLabel={`Open ${KIND_LABEL[r.kind].toLowerCase()} for ${r.purpose} at ${r.hospital.name}`}
     >
       <div className="flex items-start gap-3">
         <Icon className="mt-0.5 h-4 w-4 text-muted-foreground" />
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-medium">{r.facilityName}</span>
+            <span className="font-medium">{r.purpose}</span>
             <span className="rounded-full border px-2 py-0.5 text-[10px] uppercase tracking-wide text-muted-foreground">
               {KIND_LABEL[r.kind]}
             </span>

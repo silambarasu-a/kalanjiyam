@@ -2,9 +2,11 @@
 
 import Link from "next/link";
 import { use, useMemo, useState } from "react";
-import useSWR from "swr";
-import { ArrowLeft } from "lucide-react";
-import { KIND_LABEL } from "@/components/medical/record-dialog";
+import { useRouter } from "next/navigation";
+import useSWR, { mutate as globalMutate } from "swr";
+import { ArrowLeft, Pencil, Trash2 } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { KIND_LABEL, MedicalRecordDialog } from "@/components/medical/record-dialog";
 import type { MedicalRecordKind } from "@/components/medical/record-dialog";
 import { TransactionDetailDialog } from "@/components/transactions/transaction-detail-dialog";
 import { AttachmentList } from "@/components/attachments/attachment-list";
@@ -39,7 +41,9 @@ type Claim = {
 type MedicalRecord = {
   id: string;
   kind: MedicalRecordKind;
-  facilityName: string;
+  purpose: string;
+  hospitalId: string;
+  hospital: { id: string; name: string; kind: string; city: string | null };
   diagnosis: string | null;
   occurredAt: string;
   dischargedAt: string | null;
@@ -69,6 +73,20 @@ export default function MedicalRecordDetailPage({
   const isHospitalization = record?.kind === "HOSPITALIZATION";
   // Bill opened in the read-only detail dialog (full data + receipts).
   const [detailTxnId, setDetailTxnId] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const router = useRouter();
+  async function remove() {
+    if (!record || !confirm(`Delete this ${KIND_LABEL[record.kind].toLowerCase()}?`)) return;
+    const res = await fetch(`/api/medical-records/${record.id}`, { method: "DELETE" });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setDeleteError(body.error ?? "Couldn't delete");
+      return;
+    }
+    globalMutate((key) => typeof key === "string" && (key.startsWith("/api/medical-records") || key.startsWith("/api/hospitals")));
+    router.replace(`/medical/${record.patientContact.id}`);
+  }
 
   const grouped = useMemo(() => {
     const buckets: Record<"PRE" | "DURING" | "POST", Txn[]> = {
@@ -110,19 +128,40 @@ export default function MedicalRecordDetailPage({
         >
           <ArrowLeft className="h-3 w-3" /> {record.patientContact.name}&apos;s history
         </Link>
-        <div className="mt-1">
-          <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-semibold tracking-tight">
-              {record.facilityName}
-            </h1>
-            <span className="rounded-full border px-2 py-0.5 text-[10px] uppercase tracking-wide text-muted-foreground">
-              {KIND_LABEL[record.kind]}
-            </span>
+        <div className="mt-1 flex items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <h1 className="text-2xl font-semibold tracking-tight">{record.purpose}</h1>
+              <span className="rounded-full border px-2 py-0.5 text-[10px] uppercase tracking-wide text-muted-foreground">
+                {KIND_LABEL[record.kind]}
+              </span>
+            </div>
+            <p className="text-sm text-muted-foreground">
+              {record.patientContact.name} at{" "}
+              <Link href={`/medical/hospitals/${record.hospital.id}`} className="underline">
+                {record.hospital.name}
+              </Link>
+              {record.diagnosis ? ` · ${record.diagnosis}` : ""}
+            </p>
           </div>
-          <p className="text-sm text-muted-foreground">
-            {record.patientContact.name}
-            {record.diagnosis ? ` · ${record.diagnosis}` : ""}
-          </p>
+          <div className="flex gap-1">
+            <Button variant="outline" size="sm" className="gap-1" onClick={() => setEditing(true)}>
+              <Pencil className="h-3.5 w-3.5" /> Edit
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="gap-1"
+              onClick={remove}
+              disabled={record.transactions.length > 0 || !!record.claim}
+              title={record.transactions.length > 0 || record.claim ? "Has bills or a claim — unlink them first" : undefined}
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Delete
+            </Button>
+          </div>
+        </div>
+        <div>
+          {deleteError && <p className="text-sm text-destructive">{deleteError}</p>}
           <p className="text-xs text-muted-foreground">
             {isHospitalization
               ? `Admitted ${formatDate(record.occurredAt)}${
@@ -241,6 +280,21 @@ export default function MedicalRecordDetailPage({
         transactionId={detailTxnId}
         open={detailTxnId !== null}
         onOpenChange={(o) => !o && setDetailTxnId(null)}
+      />
+      <MedicalRecordDialog
+        open={editing}
+        onClose={() => setEditing(false)}
+        record={{
+          id: record.id,
+          kind: record.kind,
+          patientContactId: record.patientContact.id,
+          hospitalId: record.hospitalId,
+          purpose: record.purpose,
+          diagnosis: record.diagnosis,
+          occurredAt: record.occurredAt,
+          dischargedAt: record.dischargedAt,
+          notes: record.notes,
+        }}
       />
     </div>
   );

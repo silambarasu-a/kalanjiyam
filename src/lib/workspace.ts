@@ -146,7 +146,9 @@ type ScopedKind =
   | "event"
   | "livestockContract"
   | "land"
-  | "contact";
+  | "contact"
+  | "hospital"
+  | "medicalRecord";
 
 const SCOPED: Record<ScopedKind, { label: string; owner: (id: string) => Promise<string | null | undefined> }> = {
   // Seeded categories are global (workspaceId null) and shared by all.
@@ -192,6 +194,11 @@ const SCOPED: Record<ScopedKind, { label: string; owner: (id: string) => Promise
   },
   land: { label: "Land", owner: async (id) => (await prisma.land.findUnique({ where: { id }, select: { workspaceId: true } }))?.workspaceId },
   contact: { label: "Contact", owner: async (id) => (await prisma.contact.findUnique({ where: { id }, select: { workspaceId: true } }))?.workspaceId },
+  hospital: { label: "Hospital", owner: async (id) => (await prisma.hospital.findUnique({ where: { id }, select: { workspaceId: true } }))?.workspaceId },
+  medicalRecord: {
+    label: "Medical record",
+    owner: async (id) => (await prisma.medicalRecord.findUnique({ where: { id }, select: { workspaceId: true } }))?.workspaceId,
+  },
 };
 
 /**

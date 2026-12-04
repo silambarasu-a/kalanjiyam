@@ -48,6 +48,8 @@ import {
   contactChargeType,
 } from "@/components/shared/contact-repayment-toggle";
 import { CategoryCombobox } from "@/components/categories/category-combobox";
+import { EMPTY_MEDICAL_TAG, MedicalTagPicker, type MedicalTag } from "@/components/medical/medical-tag-picker";
+import { inMedicalCategoryTree } from "@/lib/medical";
 import { CategoryQuickCreateDialog } from "@/components/categories/category-quick-create-dialog";
 import { uploadReceiptsToAttachment } from "@/components/transactions/receipt-stager";
 import {
@@ -84,7 +86,6 @@ import { useFundingSources } from "@/lib/use-funding-sources";
 import { inVehicleCategoryTree } from "@/lib/vehicle-category";
 import { mutateBalances } from "@/lib/mutate-balances";
 import { fetcher } from "@/lib/swr-fetcher";
-import { contactOptionLabel } from "@/lib/contact-label";
 import { PREMIUM_FREQUENCY_OPTIONS } from "@/lib/reminder-schedule";
 import {
   requestWithLockOverride,
@@ -580,48 +581,12 @@ function IncomeExpenseForm({
     return { unit: "L", label: "Litres" };
   })();
 
-  // Medical tagging — surfaced for any category inside the Medical tree
-  // (Hospital, Doctor consultation, Medicines / Pharmacy, …). The bill is
-  // tagged to a patient + medical record (checkup or hospitalization); the
-  // pre/during/post stage only applies to hospitalization records.
-  const isMedicalMode =
-    type === "EXPENSE" &&
-    (() => {
-      const byId = new Map(categories.map((c) => [c.id, c]));
-      let c = selectedCategory;
-      for (let hops = 0; c && hops < 5; hops++) {
-        const n = c.name.toLowerCase();
-        if (n === "medical" || n === "hospital") return true;
-        c = c.parentCategoryId ? byId.get(c.parentCategoryId) : undefined;
-      }
-      return false;
-    })();
-  const [medicalRecordId, setMedicalRecordId] = useState<string | null>(null);
-  const [hospitalizationStage, setHospitalizationStage] = useState<
-    "PRE" | "DURING" | "POST"
-  >("DURING");
-  const [medicalPatientFilter, setMedicalPatientFilter] = useState<string>("");
-  const { data: contactsForMedical } = useSWR<{
-    members: { id: string; name: string; favorite?: boolean }[];
-  }>(isMedicalMode ? "/api/contacts" : null, fetcher);
-  const medicalContacts = contactsForMedical?.members ?? [];
-  const { data: medicalRecordsData } = useSWR<{
-    records: {
-      id: string;
-      kind: "CHECKUP" | "HOSPITALIZATION";
-      facilityName: string;
-      occurredAt: string;
-      dischargedAt: string | null;
-      patientContact: { id: string; name: string };
-    }[];
-  }>(
-    isMedicalMode && medicalPatientFilter
-      ? `/api/medical-records?patientContactId=${medicalPatientFilter}`
-      : null,
-    fetcher,
-  );
-  const medicalRecords = medicalRecordsData?.records ?? [];
-  const selectedMedicalRecord = medicalRecords.find((r) => r.id === medicalRecordId);
+  // Medical tagging — for any category inside the Medical tree (Hospital,
+  // Doctor consultation, Medicines / Pharmacy, …): the bill goes under a
+  // patient's visit at a hospital, picked or added in the panel; the
+  // pre/during/post stage only applies to a hospitalization.
+  const isMedicalMode = type === "EXPENSE" && !isWageMode && inMedicalCategoryTree(selectedCategory, categories);
+  const [medicalTag, setMedicalTag] = useState<MedicalTag>(EMPTY_MEDICAL_TAG);
 
   // ── Pay a bill / subscription (EXPENSE only) ──────────────────────
   // Lets the user settle an unpaid utility bill or a due subscription
@@ -842,13 +807,10 @@ function IncomeExpenseForm({
         }
         if (fuelOdometer) payload.fuelOdometer = Number(fuelOdometer);
       }
-      if (isMedicalMode && medicalRecordId) {
-        payload.medicalRecordId = medicalRecordId;
+      if (isMedicalMode && medicalTag.recordId) {
+        payload.medicalRecordId = medicalTag.recordId;
         // Stage is a hospitalization concept — never stamp it on checkups.
-        payload.hospitalizationStage =
-          selectedMedicalRecord?.kind === "HOSPITALIZATION"
-            ? hospitalizationStage
-            : null;
+        payload.hospitalizationStage = medicalTag.kind === "HOSPITALIZATION" ? medicalTag.stage : null;
       }
       // Gold/Jewellery expense → stamp ORNAMENT so reports can split
       // ornament purchases from investment-grade gold.
@@ -1280,75 +1242,12 @@ function IncomeExpenseForm({
       )}
 
       {isMedicalMode && (
-        <div className="rounded-md border bg-muted/30 p-3 space-y-2">
-          <div className="text-xs font-medium">Medical</div>
-          <div className="text-[10px] text-muted-foreground">
-            Tag this bill to a patient + record (checkup or hospitalization) so
-            it rolls up under Medical Records.
-          </div>
-          <div className="grid grid-cols-2 gap-2">
-            <select
-              className="rounded-md border bg-background px-3 py-2 text-sm"
-              value={medicalPatientFilter}
-              onChange={(e) => {
-                setMedicalPatientFilter(e.target.value);
-                setMedicalRecordId(null);
-              }}
-            >
-              <option value="">— patient —</option>
-              {medicalContacts.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {contactOptionLabel(c)}
-                </option>
-              ))}
-            </select>
-            {medicalPatientFilter && (
-              <select
-                className="rounded-md border bg-background px-3 py-2 text-sm"
-                value={medicalRecordId ?? ""}
-                onChange={(e) => setMedicalRecordId(e.target.value || null)}
-              >
-                <option value="">— pick record —</option>
-                {medicalRecords.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.kind === "CHECKUP" ? "Checkup" : "Hospitalization"} ·{" "}
-                    {r.facilityName} · {new Date(r.occurredAt).toLocaleDateString()}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-          {selectedMedicalRecord?.kind === "HOSPITALIZATION" && (
-            <select
-              className="w-full rounded-md border bg-background px-3 py-2 text-sm"
-              value={hospitalizationStage}
-              onChange={(e) =>
-                setHospitalizationStage(e.target.value as "PRE" | "DURING" | "POST")
-              }
-            >
-              <option value="PRE">Pre-hospitalization</option>
-              <option value="DURING">Hospitalization</option>
-              <option value="POST">Post-hospitalization</option>
-            </select>
-          )}
-          {medicalContacts.length === 0 ? (
-            <p className="text-[11px] text-muted-foreground">
-              No contacts yet.{" "}
-              <Link href="/contacts" className="underline">
-                Add the patient on Contacts
-              </Link>
-              .
-            </p>
-          ) : medicalPatientFilter && medicalRecords.length === 0 ? (
-            <p className="text-[11px] text-muted-foreground">
-              No medical records for this patient yet.{" "}
-              <Link href="/medical" className="underline">
-                Add one on Medical Records
-              </Link>
-              .
-            </p>
-          ) : null}
-        </div>
+        <MedicalTagPicker
+          active={isMedicalMode}
+          value={medicalTag}
+          onChange={setMedicalTag}
+          categoryName={selectedCategory?.name ?? null}
+        />
       )}
 
       {!isPayMode &&

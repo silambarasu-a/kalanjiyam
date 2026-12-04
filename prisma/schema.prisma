@@ -261,6 +261,14 @@ enum MedicalRecordKind {
   HOSPITALIZATION
 }
 
+enum HospitalKind {
+  HOSPITAL
+  CLINIC
+  LAB
+  PHARMACY
+  OTHER
+}
+
 enum GoldForm {
   ORNAMENT
   COIN
@@ -618,6 +626,7 @@ model Workspace {
   vehicles             Vehicle[]
   vehicleDocuments     VehicleDocument[]
   medicalRecords       MedicalRecord[]
+  hospitals            Hospital[]
   events               Event[]
   notifications        Notification[]
   attachments          Attachment[]
@@ -2525,10 +2534,34 @@ model InsuranceClaim {
 }
 
 /**
- * One medical event for a person (patientContact): either an outpatient
- * CHECKUP (fever, cold, consultation — occurredAt is the visit date,
- * dischargedAt stays null) or a HOSPITALIZATION episode (occurredAt is
- * the admission date, dischargedAt the discharge; null while ongoing).
+ * A place people are treated at — a hospital, clinic, lab or pharmacy —
+ * named once per workspace and picked for every visit, so one hospital's
+ * checkups and bills add up under one name.
+ */
+model Hospital {
+  id          String       @id @default(uuid())
+  workspaceId String
+  workspace   Workspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  name        String
+  kind        HospitalKind @default(HOSPITAL)
+  city        String?
+  phone       String?
+  notes       String?
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  records MedicalRecord[]
+
+  @@unique([workspaceId, name])
+}
+
+/**
+ * One medical event for a person (patientContact) at a hospital: either
+ * an outpatient CHECKUP (occurredAt is the visit date, dischargedAt stays
+ * null) or a HOSPITALIZATION episode (occurredAt is the admission date,
+ * dischargedAt the discharge; null while ongoing). `purpose` says what it
+ * was for — Baby, Pregnancy, Hair, Skin, Dental… — and `diagnosis` what
+ * was found or done.
  */
 model MedicalRecord {
   id               String            @id @default(uuid())
@@ -2536,8 +2569,10 @@ model MedicalRecord {
   workspace        Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   patientContactId String
   patientContact   Contact           @relation("MedicalRecordPatient", fields: [patientContactId], references: [id], onDelete: Restrict)
+  hospitalId       String
+  hospital         Hospital          @relation(fields: [hospitalId], references: [id], onDelete: Restrict)
   kind             MedicalRecordKind @default(HOSPITALIZATION)
-  facilityName     String
+  purpose          String
   diagnosis        String?
   occurredAt       DateTime
   dischargedAt     DateTime?
@@ -2550,6 +2585,7 @@ model MedicalRecord {
 
   @@index([workspaceId, occurredAt])
   @@index([workspaceId, patientContactId])
+  @@index([hospitalId])
 }
 
 model Notification {

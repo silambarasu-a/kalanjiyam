@@ -72,6 +72,8 @@ import { settleContactCharges, SettleError } from "@/lib/contact-settle";
 import { isChargeOverSettleViolation, isContactAdvanceViolation, CHARGE_OVERSETTLE_MESSAGE, CONTACT_ADVANCE_MESSAGE } from "@/lib/contact-settle-guards";
 import { formatINR } from "@/lib/utils";
 import { inVehicleCategoryTree } from "@/lib/vehicle-category";
+import { inMedicalCategoryTree, type HospitalizationStage, type MedicalRecordKind } from "@/lib/medical";
+import { findOrCreateHospital } from "@/lib/medical-server";
 import { fundByCode, searchFunds, searchStocks } from "@/lib/market-search";
 import { computeReminderSchedule, advanceDate } from "@/lib/reminder-schedule";
 import { computeAccountBalance } from "@/lib/account-balance";
@@ -929,6 +931,14 @@ function fuelUnitFor(fuelType: string | null): string {
   return fuelType === "ELECTRIC" ? "kWh" : fuelType === "CNG" ? "kg" : "L";
 }
 
+/** A medical bill's visit — the record it rolls up under, the stage of a hospitalization, and how to say it. */
+type MedicalTag = {
+  recordId: string;
+  stage: HospitalizationStage | null;
+  /** "Amma · Dental @ Smile Dental Care" */
+  label: string;
+};
+
 /** Write the transaction (and its splits and charges) and close the alert. */
 async function writeRecord(
   prep: Prepared,
@@ -940,6 +950,7 @@ async function writeRecord(
     /** The form's date; otherwise the alert's own. */
     date?: Date;
     vehicle?: VehicleTag | null;
+    medical?: MedicalTag | null;
   },
 ): Promise<void> {
   const { actor, alert, amount, type, accountId, cardKind } = prep;
@@ -1003,6 +1014,8 @@ async function writeRecord(
         fuelQuantity: input.vehicle?.fuelQuantity ?? null,
         fuelUnit: input.vehicle?.fuelQuantity != null ? input.vehicle.fuelUnit : null,
         fuelOdometer: input.vehicle?.fuelOdometer ?? null,
+        medicalRecordId: input.medical?.recordId ?? null,
+        hospitalizationStage: input.medical?.stage ?? null,
         userId: actor.userId,
         createdByUserId: actor.userId,
       },
@@ -1030,9 +1043,15 @@ async function writeRecord(
 
 async function confirmationHtml(
   prep: Prepared,
-  input: { category: CategoryRow | null; description: string; splits: SplitRow[]; vehicle?: VehicleTag | null },
+  input: {
+    category: CategoryRow | null;
+    description: string;
+    splits: SplitRow[];
+    vehicle?: VehicleTag | null;
+    medical?: MedicalTag | null;
+  },
 ): Promise<string> {
-  const { category, description, splits, vehicle } = input;
+  const { category, description, splits, vehicle, medical } = input;
   const parts = [
     `✅ Recorded ${inr(prep.amount)} · ${category ? esc(categoryLabel(category)) : "no category"} · “${esc(description)}”`,
   ];
@@ -1043,6 +1062,7 @@ async function confirmationHtml(
     ].filter(Boolean);
     parts.push(`🚗 ${esc(vehicle.name)}${fill.length ? ` · ${fill.join(" · ")}` : ""}`);
   }
+  if (medical) parts.push(`🩺 ${esc(medical.label)}`);
   if (splits.length) {
     const names = await prisma.contact.findMany({
       where: { id: { in: splits.map((s) => s.contactId) } },
@@ -1268,7 +1288,8 @@ export async function formView(conn: Conn, alertId: string) {
   const fund = fundDetails(a.details);
   const canBuy = type === "EXPENSE" && !fund && checkRoutePermission(actor.session, "investments", "write").allowed;
   const canCardPay = type === "EXPENSE" && !a.cardId && !fund;
-  const [invest, vehicleRows, buyHoldings, bills, utility] = await Promise.all([
+  const canSeeMedical = type === "EXPENSE" && !fund && checkRoutePermission(actor.session, "medical", "read").allowed;
+  const [invest, vehicleRows, buyHoldings, bills, utility, hospitals, medicalRecords] = await Promise.all([
     fund ? fundFormView(conn, actor, a, fund) : null,
     // The vehicles a vehicle expense can be tagged to — the transaction
     // dialog's list, for whoever may see the Vehicles page.
@@ -1290,7 +1311,51 @@ export async function formView(conn: Conn, alertId: string) {
     type === "EXPENSE" && !fund && a.amount != null
       ? billFormView(actor, { counterparty: a.counterparty, amount: Number(a.amount) })
       : null,
+    // A medical expense: the hospitals and visits a bill can be filed
+    // under, as the transaction dialog offers them.
+    canSeeMedical
+      ? prisma.hospital.findMany({
+          where: { workspaceId: actor.workspaceId },
+          orderBy: { name: "asc" },
+          select: { id: true, name: true, kind: true },
+        })
+      : [],
+    canSeeMedical
+      ? prisma.medicalRecord.findMany({
+          where: { workspaceId: actor.workspaceId },
+          orderBy: { occurredAt: "desc" },
+          take: 300,
+          select: { id: true, kind: true, purpose: true, hospitalId: true, patientContactId: true, occurredAt: true, dischargedAt: true },
+        })
+      : [],
   ]);
+  // The hospital the payee names ("APOLLO HOSPITALS ENTERPRISE" → Apollo
+  // Hospitals, Chennai): a medical bill, filed there unless changed.
+  const namedHospital = canSeeMedical ? hospitals.find((h) => payeeNamesHospital(a.counterparty, h.name)) ?? null : null;
+  if (namedHospital && !prefill.categoryId) {
+    const want = namedHospital.kind === "LAB" ? "diagnostic / lab" : namedHospital.kind === "PHARMACY" ? "medicines / pharmacy" : "hospital";
+    const cat = categories.find((c) => c.name.toLowerCase() === want) ?? categories.find((c) => c.name.toLowerCase() === "hospital");
+    if (cat) {
+      prefill.categoryId = cat.id;
+      prefill.note = `A visit at ${namedHospital.name}, going by the payee`;
+    }
+  }
+  const medical = canSeeMedical
+    ? {
+        hospitals,
+        records: medicalRecords.map((r) => ({
+          id: r.id,
+          kind: r.kind,
+          purpose: r.purpose,
+          hospitalId: r.hospitalId,
+          patientContactId: r.patientContactId,
+          occurredAt: r.occurredAt.toISOString().slice(0, 10),
+          dischargedAt: r.dischargedAt?.toISOString().slice(0, 10) ?? null,
+        })),
+        canAdd: checkRoutePermission(actor.session, "medical", "write").allowed,
+        suggestedHospitalId: namedHospital?.id ?? null,
+      }
+    : null;
   // A bill or recharge when the payee names one of the Bills page's
   // connections — ahead of the payment rail's own hint ("BILLDESK TNEB"
   // would read as a card bill) — or reads like a bill and the amount is a
@@ -1394,7 +1459,25 @@ export async function formView(conn: Conn, alertId: string) {
     })),
     contacts,
     vehicles: vehicleRows,
+    medical,
   };
+}
+
+/** Words that say what a hospital is, not which: "Apollo Hospitals" is named by "APOLLO", not by "HOSPITALS". */
+const HOSPITAL_GENERIC = new Set([
+  "hospital", "hospitals", "clinic", "clinics", "care", "health", "healthcare", "centre", "center", "medical", "medicals",
+  "nursing", "home", "the", "and", "ltd", "limited", "pvt", "private", "lab", "labs", "diagnostics", "diagnostic", "pharmacy",
+  "multi", "speciality", "specialty", "super", "institute", "sciences", "trust", "enterprise", "enterprises",
+]);
+
+/** Whether the payee's name is this hospital's: a distinctive word of the hospital's name appears whole in the payee. */
+export function payeeNamesHospital(counterparty: string | null, hospitalName: string): boolean {
+  const party = ` ${norm(counterparty ?? "")} `;
+  if (party.trim() === "") return false;
+  const words = norm(hospitalName)
+    .split(" ")
+    .filter((w) => w.length >= 4 && !HOSPITAL_GENERIC.has(w));
+  return words.length > 0 && words.some((w) => party.includes(` ${w} `));
 }
 
 export type FormSubmit =
@@ -1471,6 +1554,24 @@ export type FormSubmit =
       vehicleId?: string;
       fuelQuantity?: number;
       fuelOdometer?: number;
+      /**
+       * A medical expense: the visit the bill is filed under — one on record
+       * (`recordId`), or a new one (`new`) for a patient at a hospital picked
+       * or named; `stage` for a hospitalization's pre / during / post.
+       */
+      medical?: {
+        recordId?: string;
+        stage?: HospitalizationStage;
+        new?: {
+          patientContactId: string;
+          hospitalId?: string;
+          hospitalName?: string;
+          hospitalKind?: "HOSPITAL" | "CLINIC" | "LAB" | "PHARMACY" | "OTHER";
+          kind: MedicalRecordKind;
+          purpose: string;
+          date: string;
+        };
+      };
       description: string;
       splits: Array<{ contactId: string; amount: number; isRecoverable: boolean }>;
       recordAnyway?: boolean;
@@ -1592,6 +1693,70 @@ export async function formSubmit(conn: Conn, alertId: string, body: FormSubmit):
     };
   }
 
+  // A medical expense is filed under a patient's visit at a hospital — one
+  // on record, or one added here with the hospital named if it's new.
+  let medical: MedicalTag | null = null;
+  if (body.medical?.recordId || body.medical?.new) {
+    if (prep.type !== "EXPENSE" || !inMedicalCategoryTree(category ?? undefined, allCategories)) {
+      throw new FormError("A visit goes on a medical expense — pick a category under Medical, or clear the patient.");
+    }
+    const m = body.medical;
+    if (!checkRoutePermission(actor.session, "medical", m.new ? "write" : "read").allowed) {
+      throw new FormError("You don't have access to medical records in this workspace.", 403);
+    }
+    let record: { id: string; kind: MedicalRecordKind; purpose: string; patientName: string; hospitalName: string };
+    if (m.new) {
+      const patient = await prisma.contact.findUnique({
+        where: { id: m.new.patientContactId },
+        select: { id: true, name: true, workspaceId: true, active: true },
+      });
+      if (!patient || patient.workspaceId !== actor.workspaceId || !patient.active) throw new FormError("That patient isn't in this workspace.");
+      const visitDay = ymdToDate(m.new.date);
+      if (Number.isNaN(visitDay.getTime()) || visitDay.toISOString().slice(0, 10) !== m.new.date) throw new FormError("Pick a valid visit date.");
+      let hospital: { id: string; name: string };
+      if (m.new.hospitalId) {
+        const h = await prisma.hospital.findUnique({ where: { id: m.new.hospitalId }, select: { id: true, name: true, workspaceId: true } });
+        if (!h || h.workspaceId !== actor.workspaceId) throw new FormError("That hospital isn't in this workspace.");
+        hospital = h;
+      } else if (m.new.hospitalName?.trim()) {
+        hospital = await findOrCreateHospital(prisma, actor.workspaceId, { name: m.new.hospitalName, kind: m.new.hospitalKind ?? null });
+      } else {
+        throw new FormError("Pick the hospital, or name a new one.");
+      }
+      const created = await prisma.medicalRecord.create({
+        data: {
+          workspaceId: actor.workspaceId,
+          patientContactId: patient.id,
+          hospitalId: hospital.id,
+          kind: m.new.kind,
+          purpose: m.new.purpose.trim(),
+          occurredAt: visitDay,
+        },
+        select: { id: true, kind: true, purpose: true },
+      });
+      record = { ...created, patientName: patient.name, hospitalName: hospital.name };
+    } else {
+      const r = await prisma.medicalRecord.findUnique({
+        where: { id: m.recordId! },
+        select: {
+          id: true,
+          kind: true,
+          purpose: true,
+          workspaceId: true,
+          patientContact: { select: { name: true } },
+          hospital: { select: { name: true } },
+        },
+      });
+      if (!r || r.workspaceId !== actor.workspaceId) throw new FormError("That visit isn't in this workspace.");
+      record = { id: r.id, kind: r.kind, purpose: r.purpose, patientName: r.patientContact.name, hospitalName: r.hospital.name };
+    }
+    medical = {
+      recordId: record.id,
+      stage: record.kind === "HOSPITALIZATION" ? (m.stage ?? "DURING") : null,
+      label: `${record.patientName} · ${record.purpose} @ ${record.hospitalName}`,
+    };
+  }
+
   const splits = prep.type === "EXPENSE" ? body.splits.filter((s) => s.amount > 0) : [];
   if (prep.type === "INCOME" && body.splits.length) throw new FormError("Members can only be split on a debit.");
   if (splits.length) {
@@ -1612,6 +1777,7 @@ export async function formSubmit(conn: Conn, alertId: string, body: FormSubmit):
     suggestions: [],
     date,
     vehicle,
+    medical,
   };
   try {
     await writeRecord(prep, input);

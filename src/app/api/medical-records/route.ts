@@ -4,8 +4,10 @@ import {
   requireWorkspace,
   WorkspaceAccessError,
   assertWorkspaceContact,
+  assertWorkspaceRecords,
 } from "@/lib/workspace";
 import { medicalRecordCreateSchema } from "@/lib/validators-domain";
+import { findOrCreateHospital } from "@/lib/medical-server";
 
 function err(e: unknown) {
   if (e instanceof WorkspaceAccessError) {
@@ -20,14 +22,17 @@ export async function GET(request: Request) {
     const ctx = await requireWorkspace("medical", "read");
     const url = new URL(request.url);
     const patientContactId = url.searchParams.get("patientContactId");
+    const hospitalId = url.searchParams.get("hospitalId");
 
     const rows = await prisma.medicalRecord.findMany({
       where: {
         workspaceId: ctx.workspaceId,
         ...(patientContactId ? { patientContactId } : {}),
+        ...(hospitalId ? { hospitalId } : {}),
       },
       orderBy: { occurredAt: "desc" },
       include: {
+        hospital: { select: { id: true, name: true, kind: true } },
         patientContact: { select: { id: true, name: true, relationship: true } },
         claim: { select: { id: true, claimNumber: true, status: true } },
         _count: {
@@ -41,7 +46,9 @@ export async function GET(request: Request) {
       records: rows.map((r) => ({
         id: r.id,
         kind: r.kind,
-        facilityName: r.facilityName,
+        purpose: r.purpose,
+        hospitalId: r.hospitalId,
+        hospital: r.hospital,
         diagnosis: r.diagnosis,
         occurredAt: r.occurredAt.toISOString(),
         dischargedAt: r.dischargedAt?.toISOString() ?? null,
@@ -69,13 +76,17 @@ export async function POST(request: Request) {
     }
     const data = parsed.data;
     await assertWorkspaceContact(ctx.workspaceId, data.patientContactId);
+    await assertWorkspaceRecords(ctx.workspaceId, { hospital: data.hospitalId });
+    // A hospital named rather than picked: the one of that name, or a new one.
+    const hospitalId = data.hospitalId ?? (await findOrCreateHospital(prisma, ctx.workspaceId, data.hospital!)).id;
     const record = await prisma.medicalRecord.create({
       data: {
         workspaceId: ctx.workspaceId,
         patientContactId: data.patientContactId,
+        hospitalId,
         kind: data.kind,
-        facilityName: data.facilityName,
-        diagnosis: data.diagnosis,
+        purpose: data.purpose,
+        diagnosis: data.diagnosis ?? null,
         occurredAt: new Date(data.occurredAt),
         // Discharge only exists for hospitalization episodes.
         dischargedAt:

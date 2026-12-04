@@ -262,6 +262,8 @@ export async function GET(request: Request) {
           refundForTransactionId: t.refundForTransactionId,
           eventId: t.eventId,
           vehicleId: t.vehicleId,
+          medicalRecordId: t.medicalRecordId,
+          hospitalizationStage: t.hospitalizationStage,
           fuelQuantity: t.fuelQuantity == null ? null : Number(t.fuelQuantity),
           fuelUnit: t.fuelUnit,
           fuelOdometer: t.fuelOdometer,

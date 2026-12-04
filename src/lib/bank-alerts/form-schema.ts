@@ -49,6 +49,24 @@ export const formSubmitSchema = z.discriminatedUnion("action", [
     vehicleId: z.string().uuid().optional(),
     fuelQuantity: z.number().finite().positive("Enter the quantity filled").max(10_000).optional(),
     fuelOdometer: z.number().int().nonnegative().max(99_999_999).optional(),
+    /** A medical expense: the visit it belongs to — one on record, or a new one for a patient at a hospital. */
+    medical: z
+      .object({
+        recordId: z.string().uuid().optional(),
+        stage: z.enum(["PRE", "DURING", "POST"]).optional(),
+        new: z
+          .object({
+            patientContactId: z.string().uuid("Pick the patient"),
+            hospitalId: z.string().uuid().optional(),
+            hospitalName: z.string().trim().min(1, "Name the hospital").max(120).optional(),
+            hospitalKind: z.enum(["HOSPITAL", "CLINIC", "LAB", "PHARMACY", "OTHER"]).optional(),
+            kind: z.enum(["CHECKUP", "HOSPITALIZATION"]),
+            purpose: z.string().trim().min(1, "Say what the visit was for").max(60),
+            date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Pick a valid visit date"),
+          })
+          .optional(),
+      })
+      .optional(),
     description: z.string().max(200),
     splits: z
       .array(

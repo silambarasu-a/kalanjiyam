@@ -84,7 +84,8 @@ type DetailResponse = {
     medicalRecord: {
       id: string;
       kind: "CHECKUP" | "HOSPITALIZATION";
-      facilityName: string;
+      purpose: string;
+      hospital: { id: string; name: string };
       patientContact: { id: string; name: string };
     } | null;
     hospitalizationStage: "PRE" | "DURING" | "POST" | null;
@@ -292,7 +293,7 @@ export function TransactionDetailDialog({
                       ? "checkup"
                       : (tx.hospitalizationStage ?? "DURING").toLowerCase()
                   }`}
-                  value={`${tx.medicalRecord.patientContact.name} @ ${tx.medicalRecord.facilityName}`}
+                  value={`${tx.medicalRecord.patientContact.name} · ${tx.medicalRecord.purpose} @ ${tx.medicalRecord.hospital.name}`}
                 />
               )}
               {tx.fuelQuantity != null && (

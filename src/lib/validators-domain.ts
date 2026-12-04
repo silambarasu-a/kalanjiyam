@@ -1877,11 +1877,27 @@ export const vehicleUpdateSchema = vehicleCreateSchema
   .partial()
   .extend({ active: z.boolean().optional() });
 
-export const medicalRecordCreateSchema = z.object({
+export const hospitalKindEnum = z.enum(["HOSPITAL", "CLINIC", "LAB", "PHARMACY", "OTHER"]);
+
+export const hospitalCreateSchema = z.object({
+  name: z.string().trim().min(1, "Name the hospital").max(120),
+  kind: hospitalKindEnum.optional(),
+  city: z.string().trim().max(80).optional().nullable(),
+  phone: z.string().trim().max(30).optional().nullable(),
+  notes: z.string().trim().max(500).optional().nullable(),
+});
+
+export const hospitalUpdateSchema = hospitalCreateSchema.partial();
+
+const medicalRecordFields = z.object({
   patientContactId: z.string().uuid(),
   kind: z.enum(["CHECKUP", "HOSPITALIZATION"]),
-  facilityName: z.string().trim().min(1).max(120),
-  diagnosis: z.string().trim().max(200).optional(),
+  /** The hospital — or, instead, one to add by name (an existing one of that name is reused). */
+  hospitalId: z.string().uuid().optional(),
+  hospital: z.object({ name: z.string().trim().min(1, "Name the hospital").max(120), kind: hospitalKindEnum.optional() }).optional(),
+  /** What the visit was for: Baby, Pregnancy, Hair, Skin, Dental… */
+  purpose: z.string().trim().min(1, "Say what the visit was for").max(60),
+  diagnosis: z.string().trim().max(200).optional().nullable(),
   // Visit date for a CHECKUP, admission date for a HOSPITALIZATION.
   occurredAt: z.string(),
   // HOSPITALIZATION only — null/omitted while the stay is ongoing.
@@ -1889,7 +1905,12 @@ export const medicalRecordCreateSchema = z.object({
   notes: z.string().trim().max(1000).optional().nullable(),
 });
 
-export const medicalRecordUpdateSchema = medicalRecordCreateSchema.partial();
+export const medicalRecordCreateSchema = medicalRecordFields.refine((d) => !!d.hospitalId || !!d.hospital, {
+  message: "Pick the hospital",
+  path: ["hospitalId"],
+});
+
+export const medicalRecordUpdateSchema = medicalRecordFields.partial();
 
 const vehicleDocumentKindEnum = z.enum([
   "RC",
