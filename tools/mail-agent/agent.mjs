@@ -15,6 +15,12 @@
  *   node agent.mjs                 one run (what launchd does)
  *   node agent.mjs --dry-run       list what would be posted; post nothing
  *   node agent.mjs --since 2d      also look back further on this run
+ *   node agent.mjs --repost        post the window again, remembered or not:
+ *                                  the server answers "already seen" for what
+ *                                  it has and re-reads an alert it had set
+ *                                  aside or couldn't read whose email now
+ *                                  parses (after a parser fix, or a message
+ *                                  posted under the wrong Message-ID)
  *
  * Files:
  *   ~/Library/Application Support/kalanjiyam-mail-agent/config.json
@@ -67,10 +73,11 @@ function log(...args) {
 }
 
 function parseArgs(argv) {
-  const out = { dryRun: false, since: null };
+  const out = { dryRun: false, since: null, repost: false };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--dry-run") out.dryRun = true;
     else if (argv[i] === "--since") out.since = argv[++i];
+    else if (argv[i] === "--repost") out.repost = true;
   }
   return out;
 }
@@ -178,12 +185,22 @@ async function main() {
   let since = floor > windowStart ? floor : windowStart;
   if (args.since) since = sinceArg(args.since);
 
-  const { messages, errors } = await readMail(cfg, since);
+  const { messages, errors, stats } = await readMail(cfg, since);
   for (const e of errors ?? []) log("mail warning:", e);
-  const fresh = messages.filter((m) => m.messageId && !state.sent[m.messageId]);
+  if (stats && (stats.retried || stats.perMessage)) log("mail read:", JSON.stringify(stats));
+  const unnamed = messages.filter((m) => !m.messageId).length;
+  if (unnamed) log(`mail warning: ${unnamed} message(s) without a Message-ID left out`);
+  // The same email can sit in two of the mailboxes (a rule moving it, say):
+  // one copy is enough, the server dedupes by Message-ID anyway.
+  const seen = new Set();
+  const fresh = messages.filter((m) => {
+    if (!m.messageId || seen.has(m.messageId)) return false;
+    seen.add(m.messageId);
+    return args.repost || !state.sent[m.messageId];
+  });
 
   if (args.dryRun) {
-    log(`dry run: ${messages.length} bank emails since ${since.toISOString()}, ${fresh.length} not yet posted`);
+    log(`dry run: ${messages.length} bank emails since ${since.toISOString()}, ${fresh.length} ${args.repost ? "to post again" : "not yet posted"}`);
     for (const m of fresh) log(`  ${m.receivedAt}  ${m.sender}  ${m.subject}`);
     return;
   }
@@ -203,7 +220,8 @@ async function main() {
     const now = new Date().toISOString();
     for (const r of results) {
       state.sent[r.messageId] = now;
-      counts[r.status] = (counts[r.status] ?? 0) + 1;
+      const key = r.reread ? `RE-READ→${r.status}` : r.status;
+      counts[key] = (counts[key] ?? 0) + 1;
     }
     // Save after every batch so a later failure doesn't re-post this one.
     await writeJson(STATE, state);
@@ -214,7 +232,7 @@ async function main() {
     if (new Date(at).getTime() < cutoff) delete state.sent[id];
   }
   await writeJson(STATE, state);
-  log(`posted ${fresh.length}:`, JSON.stringify(counts));
+  log(`${args.repost ? "re-posted" : "posted"} ${fresh.length}:`, JSON.stringify(counts));
 }
 
 main().catch((e) => {

@@ -100,6 +100,14 @@ Parsed formats are in `src/lib/bank-alerts/parse.ts` and
 mentions money but matches no rule is kept as "Couldn't read" and announced in
 Telegram, so a new format is noticed rather than lost.
 
+Posting is idempotent — the server keeps one alert per Message-ID, so a run
+that overlaps the last one changes nothing. `node tools/mail-agent/agent.mjs
+--since 2d --repost` posts the window again on purpose: alerts the server has
+answer "already seen", and one it had set aside, couldn't read, or showed
+with another email's figures is re-read from the email and sent to Telegram
+afresh when it now parses — after a parser fix, say. Nothing already recorded
+is touched.
+
 ## Setup
 
 1. **Bot** — in Telegram, talk to @BotFather → `/newbot`. Keep the token and

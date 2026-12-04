@@ -19,7 +19,7 @@ import {
   MemberChargeDirection,
   MemberChargeStatus,
   MemberChargeType,
-  type Prisma,
+  Prisma,
   ReminderKind,
 } from "@/generated/prisma/client";
 import {
@@ -565,6 +565,8 @@ export type IngestResult = {
   status: BankAlertStatus | "ALREADY_SEEN";
   alertId?: string;
   note?: string;
+  /** An alert already stored, rewritten from this posting of its email. */
+  reread?: boolean;
 };
 
 export class IngestAuthError extends Error {}
@@ -585,10 +587,12 @@ export async function ingestAlerts(
   for (const msg of messages) {
     const seen = await prisma.bankAlert.findUnique({
       where: { connectionId_messageId: { connectionId: conn.id, messageId: msg.messageId } },
-      select: { id: true },
+      select: { id: true, status: true, transactionId: true, amount: true, direction: true, reference: true, sourceKey: true },
     });
     if (seen) {
-      results.push({ messageId: msg.messageId, status: "ALREADY_SEEN", alertId: seen.id });
+      results.push(
+        (await rereadAlert(conn, actor, msg, seen)) ?? { messageId: msg.messageId, status: "ALREADY_SEEN", alertId: seen.id },
+      );
       continue;
     }
     const invest = parseInvestEmail(msg);
@@ -607,11 +611,59 @@ export async function ingestAlerts(
   return results;
 }
 
+/**
+ * The same email posted again for an alert nothing was recorded from — the
+ * agent re-posts after a parser fix, or when a body had gone out under its
+ * neighbour's Message-ID. When the email now reads as a transaction the
+ * alert doesn't show (it was set aside, couldn't be read, or carries other
+ * figures), the alert is rewritten from it and sent to Telegram afresh.
+ * Null when there is nothing to change.
+ */
+async function rereadAlert(
+  conn: { id: string; workspaceId: string; telegramChatId: string | null },
+  actor: Actor,
+  msg: IngestMessage,
+  seen: {
+    id: string;
+    status: BankAlertStatus;
+    transactionId: string | null;
+    amount: Prisma.Decimal | null;
+    direction: BankAlertDirection | null;
+    reference: string | null;
+    sourceKey: string | null;
+  },
+): Promise<IngestResult | null> {
+  if (seen.transactionId) return null;
+  const open =
+    seen.status === BankAlertStatus.UNPARSED ||
+    seen.status === BankAlertStatus.IGNORED ||
+    seen.status === BankAlertStatus.PENDING ||
+    seen.status === BankAlertStatus.DUPLICATE;
+  if (!open || parseInvestEmail(msg)) return null;
+  const parsed = parseAlert(msg);
+  if (parsed.kind !== "TRANSACTION") return null;
+  const shown = seen.status === BankAlertStatus.PENDING || seen.status === BankAlertStatus.DUPLICATE;
+  if (
+    shown &&
+    seen.amount != null &&
+    Number(seen.amount) === parsed.amount &&
+    seen.direction === parsed.direction &&
+    (seen.reference ?? null) === (parsed.reference ?? null) &&
+    seen.sourceKey === sourceKeyOf(parsed)
+  ) {
+    return null;
+  }
+  const r = await storeAlert(conn, actor, msg, parsed, seen.id);
+  return { ...r, reread: true };
+}
+
 async function storeAlert(
   conn: { id: string; workspaceId: string; telegramChatId: string | null },
   actor: Actor,
   msg: IngestMessage,
   parsed: ReturnType<typeof parseAlert>,
+  /** Rewrite this alert instead of creating one (see rereadAlert). */
+  rewriteId?: string,
 ): Promise<IngestResult> {
   const base = {
     workspaceId: conn.workspaceId,
@@ -649,30 +701,36 @@ async function storeAlert(
   const duplicate = target ? await findDuplicate(conn.workspaceId, target, parsed) : null;
   const options = target ? [] : (await sourceOptionsFor(actor, parsed.instrument)).map((o) => o.key);
 
-  const row = await prisma.bankAlert.create({
-    data: {
-      ...base,
-      status: duplicate ? BankAlertStatus.DUPLICATE : BankAlertStatus.PENDING,
-      note: duplicate,
-      excerpt: parsed.excerpt.slice(0, 600),
-      bank: parsed.bank,
-      instrument: parsed.instrument,
-      last4: parsed.last4,
-      sourceKey: sourceKeyOf(parsed),
-      direction: parsed.direction,
-      amount: parsed.amount,
-      occurredOn: parsed.occurredOn ? ymdToDate(parsed.occurredOn) : null,
-      counterparty: parsed.counterparty,
-      reference: parsed.reference,
-      channel: parsed.channel,
-      isRefund: !!parsed.isRefund,
-      accountId: target?.accountId ?? null,
-      cardId: target?.cardId ?? null,
-      sourceOptions: options,
-    },
-  });
+  const data = {
+    ...base,
+    status: duplicate ? BankAlertStatus.DUPLICATE : BankAlertStatus.PENDING,
+    note: duplicate,
+    excerpt: parsed.excerpt.slice(0, 600),
+    bank: parsed.bank,
+    instrument: parsed.instrument,
+    last4: parsed.last4,
+    sourceKey: sourceKeyOf(parsed),
+    direction: parsed.direction,
+    amount: parsed.amount,
+    occurredOn: parsed.occurredOn ? ymdToDate(parsed.occurredOn) : null,
+    counterparty: parsed.counterparty,
+    reference: parsed.reference,
+    channel: parsed.channel,
+    isRefund: !!parsed.isRefund,
+    accountId: target?.accountId ?? null,
+    cardId: target?.cardId ?? null,
+    sourceOptions: options,
+  };
+  const row = rewriteId
+    ? await prisma.bankAlert.update({
+        where: { id: rewriteId },
+        data: { ...data, categoryOptions: [], details: Prisma.DbNull, skipReason: null, resolvedAt: null, transactionId: null },
+      })
+    : await prisma.bankAlert.create({ data });
   try {
-    await pushAlert(row.id);
+    // A rewritten alert gets a fresh message: an edit of one already read
+    // would go unnoticed.
+    await pushAlert(row.id, { forceNew: !!rewriteId });
   } catch (e) {
     // The alert is safe in the DB; /pending or the Settings page resends it.
     console.warn("[bank-alerts] telegram send failed", e);

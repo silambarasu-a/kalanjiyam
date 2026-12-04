@@ -106,6 +106,18 @@ test("HDFC card refund", () => {
   assert.deepEqual([p.direction, p.isRefund, p.amount, p.counterparty, p.occurredOn], ["CREDIT", true, 943.95, "PAY*TESTBUS", "2026-09-27"]);
 });
 
+test("HDFC IMPS transfer out", () => {
+  const p = tx(
+    HDFC,
+    "￼ ￼ Dear Customer, Greetings from HDFC Bank! INR 1,00,000.00 has been debited from your account ending xxxxxxxxxx2222 on 04-12-26 and credited to the account ending xxxxxxxxxx3333 via IMPS. IMPS Reference No: 433800000004 Available Balance: INR 53,395.02 Did you know? You can pay your utility bills automatically using BillPay.",
+    "View: Account update for your HDFC Bank A/c",
+  );
+  assert.deepEqual(
+    [p.instrument, p.last4, p.direction, p.amount, p.occurredOn, p.counterparty, p.reference, p.channel],
+    ["ACCOUNT", "2222", "DEBIT", 100000, "2026-12-04", "A/c ending 3333", "433800000004", "IMPS"],
+  );
+});
+
 test("HDFC notices are ignored", () => {
   assert.equal(kindOf(HDFC, "There is an upcoming E-mandate (Auto payment) of INR 149.00 for Spotify. Amount will be debited from your HDFC Bank Credit Card ending 4444 on 26/11/2026."), "IGNORED");
   assert.equal(kindOf(HDFC, "Your YouTube bill, set up through E-mandate (Auto payment), has been successfully paid using your HDFC Bank Credit Card ending 4444. Transaction Details: Amount: INR 89.00"), "IGNORED");

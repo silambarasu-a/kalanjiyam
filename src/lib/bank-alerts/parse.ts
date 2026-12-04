@@ -298,6 +298,26 @@ const RULES: Rule[] = [
       isRefund: true,
     }),
   },
+  {
+    // "INR 1,00,000.00 has been debited from your account ending xxxxxxxxxx8697
+    //  on 04-12-26 and credited to the account ending xxxxxxxxxx3338 via IMPS.
+    //  IMPS Reference No: 4338… Available Balance: …"
+    bank: "HDFC",
+    re: new RegExp(
+      `${AMT} has been (debited from|credited to) your account ending X*(\\d{2,4}) on ([\\d-/]+)(?: and (?:credited to|debited from) the account ending X*(\\d{2,4}))? via (IMPS|NEFT|RTGS|UPI)`,
+      "i",
+    ),
+    build: (m, text) => ({
+      instrument: "ACCOUNT",
+      last4: m[3],
+      direction: /debited/i.test(m[2]) ? "DEBIT" : "CREDIT",
+      amount: parseAmount(m[1]),
+      occurredOn: parseBankDate(m[4]),
+      counterparty: m[5] ? `A/c ending ${m[5]}` : null,
+      reference: after(text, /Reference No\.?:?\s*(\d+)/i),
+      channel: m[6].toUpperCase() as Channel,
+    }),
+  },
 
   // ── ICICI ───────────────────────────────────────────────────────────
   {
