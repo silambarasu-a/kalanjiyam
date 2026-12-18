@@ -50,6 +50,7 @@ type Props = {
     billingCycle?: BillingCycle | null;
     billingDay?: number | null;
     cycleVaries?: boolean;
+    netMetered?: boolean;
     amountMode?: "FIXED" | "VARIABLE" | null;
     defaultAmount?: number | null;
     prepaid?: boolean;
@@ -107,6 +108,8 @@ export function UtilityProviderForm({ initial, onSaved, onCancel }: Props) {
   // bill after a month or after two. Switches generation off in favour of
   // a "check for the bill" reminder.
   const [cycleVaries, setCycleVaries] = useState(initial?.cycleVaries ?? false);
+  // Rooftop solar on a bidirectional (net) meter — electricity only.
+  const [netMetered, setNetMetered] = useState(initial?.netMetered ?? false);
   const [amountMode, setAmountMode] = useState<"FIXED" | "VARIABLE">(
     initial?.amountMode ?? "VARIABLE",
   );
@@ -162,6 +165,7 @@ export function UtilityProviderForm({ initial, onSaved, onCancel }: Props) {
         billingCycle,
         billingDay: !prepaid && recurring && billingDay ? Number(billingDay) : null,
         cycleVaries: !prepaid && recurring ? cycleVaries : false,
+        netMetered: kind === "ELECTRICITY" ? netMetered : false,
         // A varying cadence means the bill is always entered by hand, so
         // there is no "fixed amount each cycle" to auto-charge.
         amountMode: !prepaid && recurring && cycleVaries ? "VARIABLE" : amountMode,
@@ -283,6 +287,23 @@ export function UtilityProviderForm({ initial, onSaved, onCancel }: Props) {
             rows={2}
           />
         </div>
+        {kind === "ELECTRICITY" && (
+          <div className="sm:col-span-2 space-y-1 rounded-lg border bg-muted/30 p-3">
+            <label className="flex items-center gap-2 text-xs font-medium">
+              <input
+                type="checkbox"
+                checked={netMetered}
+                onChange={(e) => setNetMetered(e.target.checked)}
+              />
+              Rooftop solar — bidirectional (net) meter
+            </label>
+            <p className="pl-6 text-[11px] text-muted-foreground">
+              {netMetered
+                ? "Each bill takes the import and export readings; the units billed are import − export."
+                : "Turn on if the meter records units imported from and exported to the grid separately."}
+            </p>
+          </div>
+        )}
       </div>
 
       <div className="space-y-2 rounded-lg border bg-muted/30 p-3">

@@ -66,6 +66,7 @@ export async function GET(
         billingCycle: p.billingCycle,
         billingDay: p.billingDay,
         cycleVaries: p.cycleVaries,
+        netMetered: p.netMetered,
         amountMode: p.amountMode,
         defaultAmount: p.defaultAmount != null ? Number(p.defaultAmount) : null,
         nextBillDate: p.nextBillDate?.toISOString() ?? null,
@@ -199,6 +200,14 @@ export async function PATCH(
           cycleVaries: effectiveRecurring
             ? (d.cycleVaries === undefined ? undefined : d.cycleVaries)
             : (existing.cycleVaries ? false : undefined),
+          // A solar net meter is an electricity thing only: moving the
+          // connection to another kind clears it.
+          netMetered:
+            (d.kind ?? existing.kind) === "ELECTRICITY"
+              ? d.netMetered
+              : existing.netMetered
+                ? false
+                : undefined,
           amountMode: (d.amountMode as UtilityAmountMode | undefined) ?? undefined,
           defaultAmount:
             d.defaultAmount === undefined ? undefined : d.defaultAmount,

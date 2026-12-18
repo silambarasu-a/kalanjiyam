@@ -126,6 +126,7 @@ export async function GET(request: Request) {
         billingCycle: p.billingCycle,
         billingDay: p.billingDay,
         cycleVaries: p.cycleVaries,
+        netMetered: p.netMetered,
         amountMode: p.amountMode,
         defaultAmount: p.defaultAmount != null ? Number(p.defaultAmount) : null,
         nextBillDate: p.nextBillDate?.toISOString() ?? null,
@@ -232,6 +233,8 @@ export async function POST(request: Request) {
           billingCycle: (data.billingCycle ?? "MONTHLY") as UtilityBillCycle,
           billingDay,
           cycleVaries: recurring ? (data.cycleVaries ?? false) : false,
+          // A solar net meter is an electricity thing only.
+          netMetered: data.kind === "ELECTRICITY" ? (data.netMetered ?? false) : false,
           amountMode: (data.amountMode ?? "VARIABLE") as UtilityAmountMode,
           defaultAmount: data.defaultAmount ?? null,
           nextBillDate,

@@ -40,6 +40,12 @@ import {
 import { inVehicleCategoryTree } from "@/lib/vehicle-category";
 import { inMedicalCategoryTree, purposeFromCategory, RECORD_KIND_LABEL, STAGE_LABEL, recordLabel, type HospitalizationStage, type MedicalRecordKind } from "@/lib/medical";
 import { HospitalSelect, NEW_HOSPITAL, PurposeSelect, type HospitalLite, type NewHospitalDraft } from "@/components/medical/pickers";
+import {
+  MeterReadingsFields,
+  readingsPayload,
+  readingsProblem,
+  type MeterReadingDraft,
+} from "@/components/bills/meter-readings-fields";
 import type { MfSearchResult, SymbolSearchResult } from "@/lib/market-search";
 import {
   NewHoldingPanel,
@@ -76,7 +82,9 @@ type BillProvider = {
   validityDays: number | null;
   lastRecharge: number | null;
   canRecharge: boolean;
-  bills: Array<{ id: string; amount: number; billDate: string; dueDate: string; estimated: boolean }>;
+  bills: Array<{ id: string; amount: number; billDate: string; dueDate: string; estimated: boolean; hasReadings: boolean }>;
+  /** Postpaid electricity: the meter, and where its registers last stood. */
+  meter: { netMetered: boolean; importFrom: number | null; exportFrom: number | null } | null;
 };
 
 export type AlertFormView = {
@@ -295,6 +303,9 @@ export function AlertRecordForm({
   const [billProviderId, setBillProviderId] = useState("");
   const [billPick, setBillPick] = useState<string | null>(null);
   const [billDate, setBillDate] = useState("");
+  /** An electricity bill's readings, typed with the payment (closed until asked for). */
+  const [readingsOpen, setReadingsOpen] = useState(false);
+  const [typedReadings, setTypedReadings] = useState<Partial<MeterReadingDraft>>({});
   const [useAdvance, setUseAdvance] = useState(true);
   /** A recharge: the plan's days (null = the connection's usual), and whether they add onto what's left. */
   const [validityDays, setValidityDays] = useState<string | null>(null);
@@ -520,6 +531,18 @@ export function AlertRecordForm({
   const billDiff = paysBill && !paysBill.estimated && amtNum > 0 ? round2(paysBill.amount - amtNum) : 0;
   const advanceCover = conn && billDiff > 0.005 && conn.advance > 0.005 ? round2(Math.min(conn.advance, billDiff)) : 0;
   const newBillDate = billDate || date;
+  // Readings go on a new bill, or one that doesn't have them yet; the last
+  // bill's current readings are this one's previous.
+  const meter = conn && !conn.prepaid ? conn.meter : null;
+  const readingsFit = !!meter && (billKey === "new" || (!!paysBill && !paysBill.hasReadings));
+  const readings: MeterReadingDraft = {
+    importPrev: typedReadings.importPrev ?? (meter?.importFrom != null ? String(meter.importFrom) : ""),
+    importCurr: typedReadings.importCurr ?? "",
+    exportPrev: typedReadings.exportPrev ?? (meter?.exportFrom != null ? String(meter.exportFrom) : ""),
+    exportCurr: typedReadings.exportCurr ?? "",
+  };
+  const sendReadings =
+    readingsFit && readingsOpen && (readings.importCurr.trim() !== "" || readings.exportCurr.trim() !== "");
   const daysText = validityDays ?? (conn?.validityDays != null ? String(conn.validityDays) : "");
   const daysNum = Number(daysText);
   const planLive = !!conn?.prepaid && !!conn.validUntil && !!date && conn.validUntil > date;
@@ -719,6 +742,9 @@ export function AlertRecordForm({
           }
         } else if (billKey === "new" && newBillDate > date) {
           return setError("The bill date can't be after the day it was paid.");
+        } else if (sendReadings) {
+          const problem = readingsProblem(readings, meter!.netMetered);
+          if (problem) return setError(problem);
         }
       }
       if (kind === "contact") {
@@ -798,6 +824,7 @@ export function AlertRecordForm({
                           billId: billKey,
                           ...(billKey === "new" ? { billDate: newBillDate } : {}),
                           ...(advanceCover > 0 ? { useAdvance } : {}),
+                          ...(sendReadings ? { readings: readingsPayload(readings, meter!.netMetered) } : {}),
                         },
                   }
                 : {}),
@@ -1340,6 +1367,7 @@ export function AlertRecordForm({
                   setBillProviderId(v);
                   setBillPick(null);
                   setValidityDays(null);
+                  setTypedReadings({});
                 }}
                 options={providerOptions}
                 placeholder="Pick the bill or plan this paid"
@@ -1370,8 +1398,8 @@ export function AlertRecordForm({
                   </label>
                   <p className="text-[11px] text-muted-foreground">
                     {unpaid.length ? "" : `No unpaid bill on ${conn.name}. `}Adds a{" "}
-                    <span className="font-medium text-foreground">{money(amtNum)}</span> bill and marks it paid — meter
-                    readings and the bill itself can go on it later from the Bills page.
+                    <span className="font-medium text-foreground">{money(amtNum)}</span> bill and marks it paid — the bill
+                    itself{meter ? ", and readings if not typed here," : ""} can go on it later from the Bills page.
                   </p>
                 </>
               ) : paysBill?.estimated ? (
@@ -1411,6 +1439,45 @@ export function AlertRecordForm({
                   Marks the {money(paysBill.amount)} bill due {dayLabel(paysBill.dueDate)} paid, as Pay on the Bills page does.
                 </p>
               ) : null}
+              {readingsFit && meter && (
+                <div className="border-t pt-2">
+                  {readingsOpen ? (
+                    <div className="space-y-2">
+                      <span className="text-xs font-medium">
+                        Meter readings{" "}
+                        <span className="font-normal text-muted-foreground">
+                          (optional{meter.netMetered ? " · solar net meter" : ""})
+                        </span>
+                      </span>
+                      <MeterReadingsFields
+                        netMetered={meter.netMetered}
+                        value={readings}
+                        onChange={(next) =>
+                          setTypedReadings((typed) => {
+                            const out = { ...typed };
+                            for (const k of Object.keys(next) as (keyof MeterReadingDraft)[]) {
+                              if (next[k] !== readings[k]) out[k] = next[k];
+                            }
+                            return out;
+                          })
+                        }
+                        prefilled={{
+                          importPrev: typedReadings.importPrev == null && meter.importFrom != null,
+                          exportPrev: typedReadings.exportPrev == null && meter.exportFrom != null,
+                        }}
+                      />
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="text-[11px] font-medium text-primary underline-offset-2 hover:underline"
+                      onClick={() => setReadingsOpen(true)}
+                    >
+                      ＋ Add the meter readings{meter.netMetered ? " (import and export)" : ""}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

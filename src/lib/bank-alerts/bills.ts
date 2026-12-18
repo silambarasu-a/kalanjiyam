@@ -25,7 +25,21 @@ export type FormBillProvider = {
   /** Recharging changes the connection itself: its owner or an admin only. */
   canRecharge: boolean;
   /** Postpaid: unpaid bills, the one due first first. */
-  bills: Array<{ id: string; amount: number; billDate: string; dueDate: string; estimated: boolean }>;
+  bills: Array<{
+    id: string;
+    amount: number;
+    billDate: string;
+    dueDate: string;
+    estimated: boolean;
+    /** Its meter readings are already in (from the Bills page). */
+    hasReadings: boolean;
+  }>;
+  /**
+   * Postpaid electricity: the meter, for readings typed with the payment —
+   * a solar net meter has an export register too; the last bill's current
+   * readings become this one's previous.
+   */
+  meter: { netMetered: boolean; importFrom: number | null; exportFrom: number | null } | null;
 };
 
 export type FormBills = {
@@ -98,16 +112,26 @@ export async function billFormView(
       advanceBalance: true,
       ownerUserId: true,
       sharedWithUserIds: true,
+      netMetered: true,
     },
   });
   if (!rows.length) return null;
   const ids = rows.map((r) => r.id);
   const prepaidIds = rows.filter((r) => r.prepaid).map((r) => r.id);
-  const [unpaid, recharges] = await Promise.all([
+  const meterIds = rows.filter((r) => r.kind === "ELECTRICITY" && !r.prepaid).map((r) => r.id);
+  const [unpaid, recharges, lastImport, lastExport] = await Promise.all([
     prisma.utilityBill.findMany({
       where: { providerId: { in: ids }, paidAt: null },
       orderBy: [{ dueDate: "asc" }, { billDate: "asc" }],
-      select: { id: true, providerId: true, billAmount: true, billDate: true, dueDate: true, estimated: true },
+      select: {
+        id: true,
+        providerId: true,
+        billAmount: true,
+        billDate: true,
+        dueDate: true,
+        estimated: true,
+        currentReading: true,
+      },
     }),
     prepaidIds.length
       ? prisma.transaction.findMany({
@@ -122,8 +146,27 @@ export async function billFormView(
           select: { utilityProviderId: true, amount: true },
         })
       : [],
+    // The latest reading on each register — the next bill starts there.
+    meterIds.length
+      ? prisma.utilityBill.findMany({
+          where: { providerId: { in: meterIds }, currentReading: { not: null } },
+          orderBy: [{ billDate: "desc" }, { createdAt: "desc" }],
+          distinct: ["providerId"],
+          select: { providerId: true, currentReading: true },
+        })
+      : [],
+    meterIds.length
+      ? prisma.utilityBill.findMany({
+          where: { providerId: { in: meterIds }, exportCurrentReading: { not: null } },
+          orderBy: [{ billDate: "desc" }, { createdAt: "desc" }],
+          distinct: ["providerId"],
+          select: { providerId: true, exportCurrentReading: true },
+        })
+      : [],
   ]);
   const lastRecharge = new Map(recharges.map((t) => [t.utilityProviderId, Number(t.amount)]));
+  const importFrom = new Map(lastImport.map((b) => [b.providerId, Number(b.currentReading)]));
+  const exportFrom = new Map(lastExport.map((b) => [b.providerId, Number(b.exportCurrentReading)]));
 
   const providers: FormBillProvider[] = rows.map((r) => ({
     id: r.id,
@@ -146,7 +189,15 @@ export async function billFormView(
             billDate: ymd(b.billDate)!,
             dueDate: ymd(b.dueDate)!,
             estimated: b.estimated,
+            hasReadings: b.currentReading != null,
           })),
+    meter: meterIds.includes(r.id)
+      ? {
+          netMetered: r.netMetered,
+          importFrom: importFrom.get(r.id) ?? null,
+          exportFrom: exportFrom.get(r.id) ?? null,
+        }
+      : null,
   }));
 
   const paysFor = (p: FormBillProvider) => p.bills.find((b) => same(b.amount, alert.amount)) ?? null;

@@ -1852,6 +1852,10 @@ model UtilityProvider {
   // Running advance balance. Increased by UTILITY_ADVANCE transactions;
   // decreased by UtilityBill.advanceApplied on Pay. Never negative.
   advanceBalance       Decimal               @default(0) @db.Decimal(14, 2)
+  // ELECTRICITY only: a rooftop-solar connection on a bidirectional (net)
+  // meter. Its bills carry an export register beside the import one, and
+  // the units billed are import − export.
+  netMetered           Boolean               @default(false)
   status               UtilityProviderStatus @default(ACTIVE)
   notes                String?
 
@@ -1889,9 +1893,17 @@ model UtilityBill {
   billAmount        Decimal         @db.Decimal(14, 2)
   // Meter readings — required for ELECTRICITY, optional otherwise.
   // unitsConsumed = currentReading - previousReading when both present.
+  // On a net-metered (solar) connection these are the IMPORT register:
+  // units drawn from the grid.
   previousReading   Decimal?        @db.Decimal(12, 3)
   currentReading    Decimal?        @db.Decimal(12, 3)
   unitsConsumed     Decimal?        @db.Decimal(12, 3)
+  // Net-metered connections only: the bidirectional meter's EXPORT
+  // register — units the panels fed into the grid. Units billed are
+  // unitsConsumed − unitsExported (a negative result is a surplus).
+  exportPreviousReading Decimal?    @db.Decimal(12, 3)
+  exportCurrentReading  Decimal?    @db.Decimal(12, 3)
+  unitsExported         Decimal?    @db.Decimal(12, 3)
   // How much of billAmount was paid from the provider's advance balance.
   // 0 = pure cash pay; equal to billAmount = fully paid from advance.
   advanceApplied    Decimal         @default(0) @db.Decimal(14, 2)

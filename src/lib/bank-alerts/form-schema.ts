@@ -39,6 +39,15 @@ export const formSubmitSchema = z.discriminatedUnion("action", [
         useAdvance: z.boolean().optional(),
         validityDays: z.number().int("Enter the validity in whole days").min(1).max(3650).optional(),
         extendFromCurrent: z.boolean().optional(),
+        /** An electricity bill's meter readings; the export pair on a solar net meter. */
+        readings: z
+          .object({
+            previousReading: z.number().nonnegative("Meter readings can't be negative").max(99_999_999).nullable().optional(),
+            currentReading: z.number().nonnegative("Meter readings can't be negative").max(99_999_999).nullable().optional(),
+            exportPreviousReading: z.number().nonnegative("Meter readings can't be negative").max(99_999_999).nullable().optional(),
+            exportCurrentReading: z.number().nonnegative("Meter readings can't be negative").max(99_999_999).nullable().optional(),
+          })
+          .optional(),
       })
       .optional(),
     closePairId: z.string().uuid().optional(),

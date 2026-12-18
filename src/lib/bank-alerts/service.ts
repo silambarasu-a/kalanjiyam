@@ -74,6 +74,7 @@ import { formatINR } from "@/lib/utils";
 import { inVehicleCategoryTree } from "@/lib/vehicle-category";
 import { inMedicalCategoryTree, type HospitalizationStage, type MedicalRecordKind } from "@/lib/medical";
 import { findOrCreateHospital } from "@/lib/medical-server";
+import { fmtUnits, netUnits, unitsBetween } from "@/lib/meter-readings";
 import { fundByCode, searchFunds, searchStocks } from "@/lib/market-search";
 import { computeReminderSchedule, advanceDate } from "@/lib/reminder-schedule";
 import { computeAccountBalance } from "@/lib/account-balance";
@@ -1543,6 +1544,13 @@ export type FormSubmit =
         useAdvance?: boolean;
         validityDays?: number;
         extendFromCurrent?: boolean;
+        /** An electricity bill's meter readings (import, and export on a solar net meter). */
+        readings?: {
+          previousReading?: number | null;
+          currentReading?: number | null;
+          exportPreviousReading?: number | null;
+          exportCurrentReading?: number | null;
+        };
       };
       /** The paired alert on the other side, closed with this one. */
       closePairId?: string;
@@ -2531,6 +2539,34 @@ async function recordBill(
             advanceUsed = round2(Math.min(Number(provider.advanceBalance), billAmount - prep.amount));
           }
           billNote = `bill due ${formatBillDate(found.dueDate)} paid`;
+        }
+        // An electricity bill's readings, typed with the payment: each
+        // register's units when both of its readings are there.
+        const rd = pick.readings;
+        // Only with a current reading: a previous one alone (carried over
+        // by the form) must not wipe what the bill already holds.
+        if (provider.kind === "ELECTRICITY" && rd && (rd.currentReading != null || rd.exportCurrentReading != null)) {
+          const exportToo = provider.netMetered;
+          await tx.utilityBill.update({
+            where: { id: bill.id },
+            data: {
+              previousReading: rd.previousReading ?? null,
+              currentReading: rd.currentReading ?? null,
+              unitsConsumed: unitsBetween(rd.previousReading, rd.currentReading),
+              ...(exportToo
+                ? {
+                    exportPreviousReading: rd.exportPreviousReading ?? null,
+                    exportCurrentReading: rd.exportCurrentReading ?? null,
+                    unitsExported: unitsBetween(rd.exportPreviousReading, rd.exportCurrentReading),
+                  }
+                : {}),
+            },
+          });
+          const imported = unitsBetween(rd.previousReading, rd.currentReading);
+          const exported = exportToo ? unitsBetween(rd.exportPreviousReading, rd.exportCurrentReading) : null;
+          const net = netUnits(imported, exported);
+          if (net != null) billNote += ` · ${fmtUnits(net)} units billed`;
+          else if (imported != null) billNote += ` · ${fmtUnits(imported)} units`;
         }
         const r = await writeBillPayment(tx, {
           workspaceId: actor.workspaceId,

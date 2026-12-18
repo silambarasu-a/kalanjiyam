@@ -2238,6 +2238,9 @@ const utilityProviderBase = z.object({
   // placeholder generation in favour of a "check for the bill" prompt,
   // and lets each real bill re-anchor the cursor. See utility-cycle.ts.
   cycleVaries: z.boolean().optional(),
+  // ELECTRICITY only: rooftop solar on a bidirectional (net) meter — bills
+  // take import and export readings. Ignored for every other kind.
+  netMetered: z.boolean().optional(),
   amountMode: utilityAmountModeEnum.optional(),
   defaultAmount: z.number().positive().max(10_000_000).optional().nullable(),
   status: utilityProviderStatusEnum.optional(),
@@ -2355,8 +2358,20 @@ const utilityBillBase = z.object({
   billAmount: z.number().positive().max(10_000_000),
   previousReading: z.number().nonnegative().max(99_999_999).optional().nullable(),
   currentReading: z.number().nonnegative().max(99_999_999).optional().nullable(),
+  // Net-metered (solar) connections: the export register. The two above
+  // are then the import register.
+  exportPreviousReading: z.number().nonnegative().max(99_999_999).optional().nullable(),
+  exportCurrentReading: z.number().nonnegative().max(99_999_999).optional().nullable(),
   notes: z.string().trim().max(1000).optional().nullable(),
 });
+
+/** The fields a paid bill still lets you change: its meter readings. */
+export const UTILITY_BILL_READING_KEYS = [
+  "previousReading",
+  "currentReading",
+  "exportPreviousReading",
+  "exportCurrentReading",
+] as const;
 
 // A period is either fully specified or not specified — a lone endpoint
 // would have the server invent the other one. Ordering is checked here so

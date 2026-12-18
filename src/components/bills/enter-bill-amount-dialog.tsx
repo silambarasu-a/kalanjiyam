@@ -9,10 +9,15 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { AmountInput } from "@/components/ui/amount-input";
 import { DateInput } from "@/components/ui/date-input";
+import {
+  MeterReadingsFields,
+  readingsDraftFrom,
+  readingsPayload,
+  readingsProblem,
+} from "@/components/bills/meter-readings-fields";
 
 type EstimatedBill = {
   id: string;
@@ -22,6 +27,8 @@ type EstimatedBill = {
   periodTo: string | null;
   previousReading: number | null;
   currentReading: number | null;
+  exportPreviousReading?: number | null;
+  exportCurrentReading?: number | null;
 };
 
 const isoDay = (value: string | null | undefined) =>
@@ -42,11 +49,14 @@ const isoDay = (value: string | null | undefined) =>
 export function EnterBillAmountDialog({
   bill,
   providerKind,
+  netMetered = false,
   onOpenChange,
   onSaved,
 }: {
   bill: EstimatedBill;
   providerKind: string;
+  /** Rooftop solar on a bidirectional meter: import and export readings. */
+  netMetered?: boolean;
   onOpenChange: (open: boolean) => void;
   onSaved: () => void;
 }) {
@@ -57,19 +67,9 @@ export function EnterBillAmountDialog({
   const [billDate, setBillDate] = useState(isoDay(bill.billDate));
   const [periodFrom, setPeriodFrom] = useState(isoDay(bill.periodFrom));
   const [periodTo, setPeriodTo] = useState(isoDay(bill.periodTo));
-  const [previousReading, setPreviousReading] = useState(
-    bill.previousReading != null ? String(bill.previousReading) : "",
-  );
-  const [currentReading, setCurrentReading] = useState(
-    bill.currentReading != null ? String(bill.currentReading) : "",
-  );
+  const [readings, setReadings] = useState(() => readingsDraftFrom(bill));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  const units =
-    isElectricity && previousReading !== "" && currentReading !== ""
-      ? Math.abs(Number(currentReading) - Number(previousReading))
-      : null;
 
   const periodLength =
     periodFrom && periodTo
@@ -90,6 +90,10 @@ export function EnterBillAmountDialog({
       return setError("Set both period dates, or clear both");
     if (periodLength != null && periodLength < 1)
       return setError("The period must end on or after it starts");
+    if (isElectricity) {
+      const problem = readingsProblem(readings, netMetered);
+      if (problem) return setError(problem);
+    }
     setSubmitting(true);
     try {
       const res = await fetch(`/api/utility-bills/${bill.id}`, {
@@ -100,14 +104,7 @@ export function EnterBillAmountDialog({
           billDate,
           periodFrom: periodFrom || null,
           periodTo: periodTo || null,
-          ...(isElectricity
-            ? {
-                previousReading:
-                  previousReading !== "" ? Number(previousReading) : null,
-                currentReading:
-                  currentReading !== "" ? Number(currentReading) : null,
-              }
-            : {}),
+          ...(isElectricity ? readingsPayload(readings, netMetered) : {}),
         }),
       });
       const body = await res.json().catch(() => ({}));
@@ -170,35 +167,7 @@ export function EnterBillAmountDialog({
             </p>
           </div>
           {isElectricity && (
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <Label>Previous reading</Label>
-                <Input
-                  inputMode="decimal"
-                  value={previousReading}
-                  onChange={(e) =>
-                    setPreviousReading(e.target.value.replace(/[^\d.]/g, ""))
-                  }
-                  placeholder="Optional"
-                />
-              </div>
-              <div>
-                <Label>Current reading</Label>
-                <Input
-                  inputMode="decimal"
-                  value={currentReading}
-                  onChange={(e) =>
-                    setCurrentReading(e.target.value.replace(/[^\d.]/g, ""))
-                  }
-                  placeholder="Optional"
-                />
-              </div>
-              {units != null && (
-                <p className="col-span-2 text-[11px] text-emerald-700">
-                  {units.toFixed(1)} units consumed
-                </p>
-              )}
-            </div>
+            <MeterReadingsFields netMetered={netMetered} value={readings} onChange={setReadings} />
           )}
           {error && <p className="text-sm text-destructive">{error}</p>}
         </div>

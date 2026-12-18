@@ -3,7 +3,6 @@
 import { useMemo, useRef, useState } from "react";
 import useSWR from "swr";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { AmountInput } from "@/components/ui/amount-input";
 import { DateInput } from "@/components/ui/date-input";
 import { Label } from "@/components/ui/label";
@@ -18,6 +17,12 @@ import type { UtilityKindValue } from "@/components/bills/utility-kind";
 import { derivedBillPeriod } from "@/lib/bill-schedule";
 import type { UtilityBillCycle } from "@/generated/prisma/client";
 import { fetcher } from "@/lib/swr-fetcher";
+import {
+  MeterReadingsFields,
+  readingsPayload,
+  readingsProblem,
+  type MeterReadingDraft,
+} from "@/components/bills/meter-readings-fields";
 
 type Provider = {
   id: string;
@@ -35,12 +40,14 @@ type Provider = {
    *  period prefill is then a guess worth checking, so it's shown
    *  expanded rather than tucked away. */
   cycleVaries?: boolean;
+  /** Rooftop solar on a bidirectional meter: import and export readings. */
+  netMetered?: boolean;
 };
 
 type Props = {
   provider: Provider;
-  /** Previous bill's currentReading — auto-populates the new bill's previousReading for EB. */
-  previousMeterReading?: number | null;
+  /** The last bill's current readings — carried over as this bill's previous ones (EB). */
+  previousReadings?: { import: number | null; export: number | null } | null;
   onSaved: (billId: string) => void;
   onCancel: () => void;
 };
@@ -78,22 +85,27 @@ function nextDueDateFor(dayOfMonth: number): string {
 
 export function UtilityBillForm({
   provider,
-  previousMeterReading,
+  previousReadings,
   onSaved,
   onCancel,
 }: Props) {
   const ownerId = useInstantAttachmentOwnerId();
   const uploaderRef = useRef<InstantAttachmentUploaderHandle | null>(null);
 
-  // Fetch last bill if no previousMeterReading provided (for stand-alone use).
-  const { data: lastBillRes } = useSWR<{ bills: { currentReading: number | null }[] }>(
-    provider.kind === "ELECTRICITY" && previousMeterReading == null
+  // Fetch the last bill if its readings weren't passed in (stand-alone use).
+  const { data: lastBillRes } = useSWR<{
+    bills: { currentReading: number | null; exportCurrentReading: number | null }[];
+  }>(
+    provider.kind === "ELECTRICITY" && previousReadings == null
       ? `/api/utility-bills?providerId=${provider.id}&status=paid`
       : null,
     fetcher,
   );
-  const inferredPrev =
-    previousMeterReading ?? lastBillRes?.bills?.[0]?.currentReading ?? null;
+  const lastBill = lastBillRes?.bills?.[0];
+  const inferredPrev = previousReadings?.import ?? lastBill?.currentReading ?? null;
+  const inferredExportPrev =
+    previousReadings?.export ?? lastBill?.exportCurrentReading ?? null;
+  const netMetered = provider.kind === "ELECTRICITY" && !!provider.netMetered;
 
   const [billDate, setBillDate] = useState(todayIso());
   // Default due date: grace period (days after the bill) wins, else the
@@ -106,15 +118,26 @@ export function UtilityBillForm({
         : inDays(10),
   );
   const [billAmount, setBillAmount] = useState("");
-  // User-typed override of previousReading. When blank, we fall through
-  // to `inferredPrev` from the last paid bill so the displayed value
-  // updates as SWR resolves — no reset effect needed.
-  const [previousReadingOverride, setPreviousReadingOverride] = useState<string | null>(
-    null,
-  );
-  const previousReading =
-    previousReadingOverride ?? (inferredPrev != null ? String(inferredPrev) : "");
-  const [currentReading, setCurrentReading] = useState("");
+  // What the user typed into the readings. An untouched previous reading
+  // falls through to the last bill's, so it updates as SWR resolves — no
+  // reset effect needed.
+  const [typedReadings, setTypedReadings] = useState<Partial<MeterReadingDraft>>({});
+  const readings: MeterReadingDraft = {
+    importPrev: typedReadings.importPrev ?? (inferredPrev != null ? String(inferredPrev) : ""),
+    importCurr: typedReadings.importCurr ?? "",
+    exportPrev:
+      typedReadings.exportPrev ?? (inferredExportPrev != null ? String(inferredExportPrev) : ""),
+    exportCurr: typedReadings.exportCurr ?? "",
+  };
+  function changeReadings(next: MeterReadingDraft) {
+    setTypedReadings((typed) => {
+      const out = { ...typed };
+      for (const k of Object.keys(next) as (keyof MeterReadingDraft)[]) {
+        if (next[k] !== readings[k]) out[k] = next[k];
+      }
+      return out;
+    });
+  }
   const [notes, setNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -151,14 +174,6 @@ export function UtilityBillForm({
     return Math.round((b - a) / 86_400_000) + 1;
   }, [periodFrom, periodTo]);
 
-  const unitsConsumed = useMemo(() => {
-    if (provider.kind !== "ELECTRICITY") return null;
-    const prev = Number(previousReading);
-    const curr = Number(currentReading);
-    if (!Number.isFinite(prev) || !Number.isFinite(curr)) return null;
-    return Math.abs(curr - prev);
-  }, [provider.kind, previousReading, currentReading]);
-
   async function submit() {
     setError(null);
     const amountNum = Number(billAmount);
@@ -166,6 +181,10 @@ export function UtilityBillForm({
       return setError("Enter a positive bill amount");
     if (periodFrom && periodTo && periodLength == null)
       return setError("The period must end on or after it starts");
+    if (provider.kind === "ELECTRICITY") {
+      const problem = readingsProblem(readings, netMetered);
+      if (problem) return setError(problem);
+    }
     setSubmitting(true);
     try {
       const payload = {
@@ -176,9 +195,7 @@ export function UtilityBillForm({
         periodFrom: periodFrom || null,
         periodTo: periodTo || null,
         billAmount: amountNum,
-        previousReading:
-          previousReading !== "" ? Number(previousReading) : null,
-        currentReading: currentReading !== "" ? Number(currentReading) : null,
+        ...(provider.kind === "ELECTRICITY" ? readingsPayload(readings, netMetered) : {}),
         notes: notes.trim() || null,
       };
       const res = await fetch("/api/utility-bills", {
@@ -247,39 +264,17 @@ export function UtilityBillForm({
           <AmountInput value={billAmount} onChange={setBillAmount} />
         </div>
         {provider.kind === "ELECTRICITY" && (
-          <>
-            <div>
-              <Label>Previous reading</Label>
-              <Input
-                value={previousReading}
-                onChange={(e) =>
-                  setPreviousReadingOverride(e.target.value.replace(/[^\d.]/g, ""))
-                }
-                inputMode="decimal"
-                placeholder={inferredPrev != null ? String(inferredPrev) : "—"}
-              />
-              {inferredPrev != null && (
-                <p className="mt-1 text-[10px] text-muted-foreground">
-                  Auto-filled from last bill
-                </p>
-              )}
-            </div>
-            <div>
-              <Label>Current reading</Label>
-              <Input
-                value={currentReading}
-                onChange={(e) =>
-                  setCurrentReading(e.target.value.replace(/[^\d.]/g, ""))
-                }
-                inputMode="decimal"
-              />
-              {unitsConsumed != null && (
-                <p className="mt-1 inline-flex items-center rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-medium text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                  {unitsConsumed.toFixed(1)} units consumed
-                </p>
-              )}
-            </div>
-          </>
+          <div className="col-span-2">
+            <MeterReadingsFields
+              netMetered={netMetered}
+              value={readings}
+              onChange={changeReadings}
+              prefilled={{
+                importPrev: typedReadings.importPrev == null && inferredPrev != null,
+                exportPrev: typedReadings.exportPrev == null && inferredExportPrev != null,
+              }}
+            />
+          </div>
         )}
       </div>
 
