@@ -136,6 +136,12 @@ enum LoanDirection {
 enum LoanRepaymentMode {
   EMI
   AD_HOC
+  // Equal principal instalments: every cycle repays the same slice of
+  // principal (`Loan.principalInstalment`) plus the interest that accrued on
+  // the balance over the actual days of the cycle, so the instalment falls
+  // through the life of the loan. Still an instalment schedule with due
+  // dates — everything that asks "is this AD_HOC?" treats it like EMI.
+  EQUAL_PRINCIPAL
 }
 
 enum LoanInterestCadence {
@@ -1973,6 +1979,12 @@ model Loan {
   interestRate      Decimal?             @db.Decimal(6, 3)
   gstOnInterest     Decimal?             @db.Decimal(6, 3)
   emiAmount         Decimal?             @db.Decimal(12, 2)
+  // EQUAL_PRINCIPAL loans only: the principal repaid by every instalment.
+  // On such a loan `emiAmount` is not a fixed EMI but the instalment due on
+  // `nextDueDate` (this slice + the cycle's interest), rewritten whenever the
+  // balance, the rate or the due date moves, so every reader that shows "the
+  // EMI" shows the amount actually coming up.
+  principalInstalment Decimal?           @db.Decimal(12, 2)
   tenure            Int?
   frequency         LoanFrequency        @default(MONTHLY)
   // AD_HOC hand loans only: how often interest is settled. NULL on EMI loans

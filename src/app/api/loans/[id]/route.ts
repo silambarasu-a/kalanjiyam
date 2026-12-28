@@ -9,15 +9,19 @@ import {
   LoanLedgerKind,
   TransactionType,
   TransactionKind,
+  type LoanRepaymentMode,
 } from "@/generated/prisma/client";
 import {
   advanceByCycle,
   calculateEMI,
   countPaidEmis,
+  cyclesBetween,
+  defaultPrincipalInstalment,
   monthsPerCycle,
   scheduleFromFirstDue,
   type LoanFrequency,
 } from "@/lib/loan-math";
+import { equalPrincipalDue } from "@/lib/loan-accrual";
 import { nextInterestDueDate } from "@/lib/hand-loan-interest";
 import { counterpartyName } from "@/lib/loan-direction";
 import { statementDueDateAfterEdit } from "@/lib/statement-period";
@@ -101,6 +105,8 @@ export async function GET(
         interestRate: loan.interestRate == null ? null : Number(loan.interestRate),
         gstOnInterest: loan.gstOnInterest == null ? null : Number(loan.gstOnInterest),
         emiAmount: loan.emiAmount == null ? null : Number(loan.emiAmount),
+        principalInstalment:
+          loan.principalInstalment == null ? null : Number(loan.principalInstalment),
         tenure: loan.tenure,
         frequency: loan.frequency,
         interestCadence: loan.interestCadence,
@@ -230,14 +236,41 @@ export async function PATCH(
         { status: 400 }
       );
     }
-    if (data.repaymentMode && data.repaymentMode !== loan.repaymentMode) {
-      return NextResponse.json(
-        { error: "Cannot change how this loan is settled" },
-        { status: 400 }
-      );
+    //
+    // The one switch allowed is between the two instalment schedules, fixed
+    // EMI and equal principal: both record the same repayments against the
+    // same due dates, so nothing already posted is stranded — only the
+    // instalment and the projection change. (How a loan turns out to be
+    // repaid is often only clear from the bank's schedule, after it is in.)
+    //
+    // The schema fills in "EMI" when the field is left out, so a body that
+    // does not name the mode must not read as a request to turn an
+    // equal-principal loan back into a fixed-EMI one.
+    const modeSent =
+      typeof (body as { repaymentMode?: unknown } | null)?.repaymentMode === "string";
+    const requestedMode: LoanRepaymentMode =
+      !modeSent && loan.repaymentMode === "EQUAL_PRINCIPAL"
+        ? loan.repaymentMode
+        : ((data.repaymentMode ?? loan.repaymentMode) as LoanRepaymentMode);
+    const modeChanged = requestedMode !== loan.repaymentMode;
+    if (modeChanged) {
+      const instalmentModes = ["EMI", "EQUAL_PRINCIPAL"];
+      const allowed =
+        instalmentModes.includes(loan.repaymentMode) &&
+        instalmentModes.includes(requestedMode) &&
+        loan.direction === "BORROWED" &&
+        loan.source !== "CARD_EMI" &&
+        (data.kind ?? loan.kind) !== "CREDIT_CARD_LOAN";
+      if (!allowed) {
+        return NextResponse.json(
+          { error: "Cannot change how this loan is settled" },
+          { status: 400 }
+        );
+      }
     }
     const isLent = loan.direction === "LENT";
     const isAdHoc = loan.repaymentMode === "AD_HOC";
+    const isEqualPrincipal = requestedMode === "EQUAL_PRINCIPAL";
     // Upfront charges are stripped from private lending only — a bank bullet
     // loan (gold, overdraft) still carries processing and valuation fees.
     const stripCharges = isAdHoc && loan.source !== "BANK";
@@ -384,15 +417,19 @@ export async function PATCH(
         : loan.interestRate == null
           ? 0
           : Number(loan.interestRate);
+    // The amount on file is only an EMI to carry over when the loan was, and
+    // stays, a fixed-EMI loan: on an equal-principal loan it is the instalment
+    // coming up, not a contract figure.
     const explicitEmi =
       data.emiAmount !== undefined
         ? data.emiAmount
-        : loan.emiAmount == null
+        : loan.emiAmount == null || modeChanged || isEqualPrincipal
           ? null
           : Number(loan.emiAmount);
     // No instalment on an ad-hoc loan — a computed one would make the detail
-    // page render a schedule the two parties never agreed to.
-    const newEmiNum = isAdHoc
+    // page render a schedule the two parties never agreed to. And no EMI on an
+    // equal-principal loan; its instalment is set below from the due date.
+    const newEmiNum = isAdHoc || isEqualPrincipal
       ? null
       : explicitEmi != null
         ? Number(explicitEmi)
@@ -443,10 +480,45 @@ export async function PATCH(
         { status: 400 },
       );
     }
+    // Equal principal: the slice each instalment repays, as stored unless the
+    // client sends one; the balance spread over the tenure when there is none.
+    const newPrincipalSlice = isEqualPrincipal
+      ? ((data.principalInstalment !== undefined
+          ? data.principalInstalment
+          : loan.principalInstalment == null
+            ? null
+            : Number(loan.principalInstalment)) ??
+        defaultPrincipalInstalment(newOutstandingNum || newPrincipalNum, newTenure ?? null))
+      : null;
+    if (isEqualPrincipal && !newPrincipalSlice) {
+      return NextResponse.json(
+        { error: "Enter the principal repaid each instalment" },
+        { status: 400 },
+      );
+    }
     // Cycles already paid off, read off how far the outstanding sits below
     // the principal — the same heuristic as on create.
-    const paidCycles =
-      newEmiNum && newTenure && newRateNum > 0 && newOutstandingNum < newPrincipalNum
+    //
+    // Not for an equal-principal loan: its balance can sit above the principal
+    // (interest added before the instalments begin), so amounts say nothing
+    // reliable about how many are paid. The due date does — it has moved one
+    // cycle on from the first for every instalment retired — and that count
+    // carries over to whatever the schedule is edited to, including a switch
+    // from equal principal back to a fixed EMI.
+    const retiredCycles = loan.nextDueDate
+      ? Math.max(
+          0,
+          cyclesBetween(
+            loan.firstDueDate ??
+              advanceByCycle(new Date(loan.startedAt), loan.frequency as LoanFrequency, 1),
+            loan.nextDueDate,
+            loan.frequency as LoanFrequency,
+          ),
+        )
+      : 0;
+    const paidCycles = isEqualPrincipal || modeChanged
+      ? retiredCycles
+      : newEmiNum && newTenure && newRateNum > 0 && newOutstandingNum < newPrincipalNum
         ? countPaidEmis(
             newPrincipalNum,
             newRateNum,
@@ -523,12 +595,55 @@ export async function PATCH(
               })
             : fromFirstDue
               ? fromFirstDue.nextDueDate
-              : newEmiNum && newTenure
+              : (newEmiNum || isEqualPrincipal) && newTenure
                 ? advanceByCycle(new Date(newStartedAt), newFrequency, paidCycles + 1)
                 : null
           : data.nextDueDate
             ? new Date(data.nextDueDate)
             : null;
+
+    // What goes on file as the instalment. Equal principal: the one due on
+    // the next due date, for the balance and rate as they now stand. A loan
+    // switched back to a fixed EMI gets the EMI worked out above; every other
+    // loan keeps the long-standing rule (what the client sent, else as stored).
+    // The repayments are part of it: interest runs from the date it is
+    // settled to, on the balance as it stood each day since.
+    const epEntries =
+      isEqualPrincipal && newPrincipalSlice && computedNextDueDate && newOutstandingNum > 0
+        ? await prisma.loanLedgerEntry.findMany({
+            where: { loanId: id, kind: LoanLedgerKind.REPAYMENT },
+            select: {
+              paidAt: true,
+              periodTo: true,
+              interestAmount: true,
+              principalAmount: true,
+            },
+          })
+        : null;
+    const storedEmi = isAdHoc
+      ? null
+      : isEqualPrincipal
+        ? epEntries && newPrincipalSlice && computedNextDueDate
+          ? equalPrincipalDue({
+              outstanding: newOutstandingNum,
+              annualRate: newRateNum,
+              principalInstalment: newPrincipalSlice,
+              startedAt: newStartedAt,
+              nextDueDate: computedNextDueDate,
+              frequency: newFrequency,
+              entries: epEntries.map((e) => ({
+                paidAt: e.paidAt,
+                periodTo: e.periodTo,
+                interestAmount: Number(e.interestAmount),
+                principalAmount: Number(e.principalAmount),
+              })),
+            }).total || null
+          : null
+        : modeChanged
+          ? newEmiNum
+          : data.emiAmount !== undefined
+            ? data.emiAmount
+            : loan.emiAmount;
 
     const result = await prisma.$transaction(async (tx) => {
       const updatedLoan = await tx.loan.update({
@@ -564,11 +679,9 @@ export async function PATCH(
             : data.gstOnInterest !== undefined
               ? data.gstOnInterest
               : loan.gstOnInterest,
-          emiAmount: isAdHoc
-            ? null
-            : data.emiAmount !== undefined
-              ? data.emiAmount
-              : loan.emiAmount,
+          emiAmount: storedEmi,
+          principalInstalment: newPrincipalSlice,
+          ...(modeChanged ? { repaymentMode: requestedMode } : {}),
           tenure: data.tenure !== undefined ? data.tenure : loan.tenure,
           frequency: newFrequency,
           interestCadence: newInterestCadence,

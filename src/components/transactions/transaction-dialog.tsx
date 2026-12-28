@@ -2273,7 +2273,7 @@ type EmiLoan = {
   id: string;
   source: "BANK" | "HAND_FORMAL" | "CARD_EMI";
   direction: "BORROWED" | "LENT";
-  repaymentMode: "EMI" | "AD_HOC";
+  repaymentMode: "EMI" | "AD_HOC" | "EQUAL_PRINCIPAL";
   lender: string;
   counterparty: string;
   outstanding: number;

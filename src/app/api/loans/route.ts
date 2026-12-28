@@ -11,6 +11,8 @@ import { loanCreateSchema } from "@/lib/validators-domain";
 import {
   calculateEMI,
   countPaidEmis,
+  defaultPrincipalInstalment,
+  equalPrincipalInstalment,
   monthsPerCycle,
   advanceByCycle,
   scheduleFromFirstDue,
@@ -132,13 +134,15 @@ export async function GET(request: Request) {
     // loans with ledger entries appear; the rest report 0, which is all that
     // was ever knowable for pre-ledger history.
     const interestByLoan = new Map<string, number>();
+    const principalByLoan = new Map<string, number>();
     if (loans.length > 0) {
       const sums = await prisma.loanLedgerEntry.groupBy({
         by: ["loanId"],
         where: { loanId: { in: loans.map((l) => l.id) }, kind: "REPAYMENT" },
-        _sum: { interestAmount: true, gstAmount: true },
+        _sum: { interestAmount: true, gstAmount: true, principalAmount: true },
       });
       for (const s of sums) {
+        principalByLoan.set(s.loanId, Number(s._sum.principalAmount ?? 0));
         interestByLoan.set(
           s.loanId,
           Number(s._sum.interestAmount ?? 0) + Number(s._sum.gstAmount ?? 0),
@@ -168,9 +172,12 @@ export async function GET(request: Request) {
         principal: Number(l.principal),
         outstanding: Number(l.outstanding),
         interestSettled: interestByLoan.get(l.id) ?? 0,
+        principalSettled: principalByLoan.get(l.id) ?? 0,
         interestRate: l.interestRate == null ? null : Number(l.interestRate),
         gstOnInterest: l.gstOnInterest == null ? null : Number(l.gstOnInterest),
         emiAmount: l.emiAmount == null ? null : Number(l.emiAmount),
+        principalInstalment:
+          l.principalInstalment == null ? null : Number(l.principalInstalment),
         tenure: l.tenure,
         frequency: l.frequency,
         interestCadence: l.interestCadence,
@@ -350,7 +357,28 @@ export async function POST(request: Request) {
     // so a hand-rolled request can't create a quarterly-cycle ad-hoc loan whose
     // tenure then silently means something else.
     const frequency = isAdHoc ? "MONTHLY" : (data.frequency ?? "MONTHLY");
-    const tenureCycles = data.tenure ?? null;
+
+    // Equal principal: the loan repays a fixed slice of principal every
+    // instalment, so the slice — not an EMI — is what defines the schedule.
+    // Left out, it is the balance spread over the tenure; and a tenure left
+    // out is however many slices the balance takes.
+    const isEqualPrincipal = data.repaymentMode === "EQUAL_PRINCIPAL";
+    const openingBalance = data.outstanding ?? data.principal;
+    const principalSlice = isEqualPrincipal
+      ? (data.principalInstalment ??
+        defaultPrincipalInstalment(openingBalance, data.tenure ?? null))
+      : null;
+    if (isEqualPrincipal && !principalSlice) {
+      return NextResponse.json(
+        { error: "Enter the principal repaid each instalment" },
+        { status: 400 },
+      );
+    }
+    const tenureCycles =
+      data.tenure ??
+      (isEqualPrincipal && principalSlice
+        ? Math.max(1, Math.ceil(openingBalance / principalSlice))
+        : null);
     const totalMonths =
       tenureCycles != null ? tenureCycles * monthsPerCycle(frequency) : null;
 
@@ -359,7 +387,10 @@ export async function POST(request: Request) {
     // reducing-balance EMI so every loan has a numeric EMI on file. An AD_HOC
     // loan has no instalment at all — a computed one would make the UI render a
     // schedule the two parties never agreed to.
-    const computedEmi = isAdHoc
+    //
+    // Nor does an equal-principal loan have an EMI: its `emiAmount` is the
+    // instalment coming up, worked out below once the due date is known.
+    const computedEmi = isAdHoc || isEqualPrincipal
       ? null
       : (data.emiAmount ??
         (data.interestRate != null && tenureCycles
@@ -386,8 +417,16 @@ export async function POST(request: Request) {
 
     // Cycles an `isExisting` loan has already paid off, read off how far the
     // entered outstanding sits below the principal.
-    const paidCycles =
-      computedEmi &&
+    const paidCycles = isEqualPrincipal
+      ? // Each instalment repays one slice, so the slices already repaid are
+        // the instalments already paid.
+        principalSlice &&
+        data.isExisting &&
+        data.outstanding != null &&
+        data.outstanding < data.principal
+        ? Math.max(0, Math.round((data.principal - data.outstanding) / principalSlice))
+        : 0
+      : computedEmi &&
       tenureCycles &&
       data.isExisting &&
       data.interestRate != null &&
@@ -464,9 +503,25 @@ export async function POST(request: Request) {
             )
           : fromFirstDue
             ? fromFirstDue.nextDueDate
-            : computedEmi && tenureCycles
+            : (computedEmi || isEqualPrincipal) && tenureCycles
               ? advanceByCycle(new Date(data.startedAt), frequency, paidCycles + 1)
               : null;
+
+    // What goes on file as the instalment: the EMI, or on an equal-principal
+    // loan the instalment due on that first date — one slice plus the interest
+    // of the cycle it closes.
+    const storedEmi =
+      isEqualPrincipal && principalSlice
+        ? computedNextDueDate && openingBalance > 0
+          ? equalPrincipalInstalment({
+              outstanding: openingBalance,
+              annualRate: data.interestRate ?? 0,
+              principalInstalment: principalSlice,
+              frequency,
+              dueDate: computedNextDueDate,
+            }).total || null
+          : null
+        : computedEmi;
 
     // If the client supplied a per-line breakdown, sum it; otherwise fall
     // back to the explicit `charges` total. This is the amount that banks
@@ -536,8 +591,9 @@ export async function POST(request: Request) {
           interestRate: data.interestRate ?? null,
           // GST on interest is a card-EMI construct; private lending has none.
           gstOnInterest: isAdHoc ? null : data.gstOnInterest ?? null,
-          emiAmount: computedEmi,
-          tenure: data.tenure ?? null,
+          emiAmount: storedEmi,
+          principalInstalment: principalSlice,
+          tenure: tenureCycles,
           frequency: frequency as LoanFrequency,
           interestCadence: isAdHoc
             ? ((data.interestCadence ?? null) as LoanInterestCadence | null)

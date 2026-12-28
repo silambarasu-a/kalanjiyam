@@ -10,12 +10,15 @@ import {
   ReminderStatus,
 } from "@/generated/prisma/client";
 import {
+  advanceByCycle,
+  cyclesBetween,
   reverseLoanPaymentPrincipal,
   splitPayment,
   type LoanFrequency,
 } from "@/lib/loan-math";
 import {
   applyPaymentBankStyle,
+  equalPrincipalDue,
   isEmiPrepayment,
   recalculatedEmi,
 } from "@/lib/loan-accrual";
@@ -724,10 +727,15 @@ const body = await request.json();
                 rate,
                 freq,
               );
-          const balanceBeforeNew = Math.min(
-            principal,
-            Number(full.loan.outstanding) + oldPrincipalAddBack,
-          );
+          // Capped at the principal only when the add-back is a guess. A
+          // stored split is exact, and a balance can legitimately sit above
+          // the principal (interest added to the loan before its instalments
+          // begin) — capping there would write that interest off.
+          const balanceBeforeNew = loanClass.entry
+            ? Number(full.loan.outstanding) + oldPrincipalAddBack
+            : Math.min(principal, Number(full.loan.outstanding) + oldPrincipalAddBack);
+          const isEqualPrincipal = full.loan.repaymentMode === "EQUAL_PRINCIPAL";
+          const principalSlice = Number(full.loan.principalInstalment ?? 0);
 
           // Re-accrue over the window this payment originally covered, so the
           // corrected amount is split the same way /pay would have split it on
@@ -736,9 +744,41 @@ const body = await request.json();
           // re-split is meant to stay consistent with. Falls back to the
           // formula for card EMIs (fixed statement interest) and for
           // pre-ledger rows, which have no period to re-accrue over.
+          //
+          // Equal principal: the correction keeps what the payment was. A
+          // scheduled instalment repaid its fixed slice, so the slice stays
+          // and the interest takes the difference; any other payment keeps
+          // its interest and the principal takes it.
           const period = loanClass.entry?.periodFrom ?? null;
-          const newSplit =
-            period && full.loan.source !== "CARD_EMI"
+          const epResplit = (() => {
+            if (!isEqualPrincipal || !loanClass.entry) return null;
+            const oldPrincipal = Number(loanClass.entry.principalAmount);
+            const oldInterest = Number(loanClass.entry.interestAmount);
+            // Interest in it is what tells an instalment from an extra
+            // payment that happened to equal the slice.
+            const wasInstalment =
+              oldInterest > 0 &&
+              Math.abs(oldPrincipal - Math.min(principalSlice, balanceBeforeNew)) <= 1;
+            if (wasInstalment && newAmount >= oldPrincipal) {
+              return {
+                principal: oldPrincipal,
+                interest: Math.round((newAmount - oldPrincipal) * 100) / 100,
+                gst: 0,
+              };
+            }
+            const interest = Math.min(newAmount, oldInterest);
+            return {
+              principal: Math.min(
+                balanceBeforeNew,
+                Math.round((newAmount - interest) * 100) / 100,
+              ),
+              interest,
+              gst: 0,
+            };
+          })();
+          const newSplit = epResplit
+            ? epResplit
+            : period && full.loan.source !== "CARD_EMI"
               ? applyPaymentBankStyle({
                   amount: newAmount,
                   outstanding: balanceBeforeNew,
@@ -774,11 +814,61 @@ const body = await request.json();
                   asOf: new Date(),
                 })
               : null;
+          // Equal principal: the instalment on file is the one coming up, so
+          // it follows the corrected balance — worked from the repayments as
+          // they will stand, this one with its new split.
+          const epWanted =
+            isEqualPrincipal &&
+            principalSlice > 0 &&
+            finalOutstanding > 0 &&
+            full.loan.nextDueDate != null;
+          const epEntries = epWanted
+            ? await tx.loanLedgerEntry.findMany({
+                where: { loanId: full.loan.id, kind: "REPAYMENT" },
+                select: {
+                  id: true,
+                  paidAt: true,
+                  periodTo: true,
+                  interestAmount: true,
+                  principalAmount: true,
+                },
+              })
+            : [];
+          const epInstalment =
+            epWanted && full.loan.nextDueDate
+              ? equalPrincipalDue({
+                  outstanding: finalOutstanding,
+                  annualRate: rate,
+                  principalInstalment: principalSlice,
+                  startedAt: full.loan.startedAt,
+                  nextDueDate: full.loan.nextDueDate,
+                  frequency: freq,
+                  entries: epEntries.map((e) =>
+                    e.id === loanClass.entry?.id
+                      ? {
+                          paidAt: e.paidAt,
+                          periodTo: e.periodTo,
+                          interestAmount: newSplit.interest,
+                          principalAmount: newSplit.principal,
+                        }
+                      : {
+                          paidAt: e.paidAt,
+                          periodTo: e.periodTo,
+                          interestAmount: Number(e.interestAmount),
+                          principalAmount: Number(e.principalAmount),
+                        },
+                  ),
+                }).total
+              : null;
           await tx.loan.update({
             where: { id: full.loan.id },
             data: {
               outstanding: finalOutstanding,
-              ...(restoredEmi != null ? { emiAmount: restoredEmi } : {}),
+              ...(epInstalment != null
+                ? { emiAmount: epInstalment }
+                : restoredEmi != null
+                  ? { emiAmount: restoredEmi }
+                  : {}),
               active: !willClose,
               foreclosedAt:
                 willClose && full.loan.active
@@ -1165,10 +1255,15 @@ export async function DELETE(
               t.loan.interestRate ? Number(t.loan.interestRate) : 0,
               (t.loan.frequency ?? "MONTHLY") as LoanFrequency
             );
-        const newOutstanding = Math.min(
-          Number(t.loan.principal),
-          Number(t.loan.outstanding) + principalAddBack
-        );
+        // Capped at the principal only when the add-back is a guess — see
+        // the edit path: a stored split is exact, and a balance can sit above
+        // the principal.
+        const newOutstanding = loanClass.entry
+          ? Number(t.loan.outstanding) + principalAddBack
+          : Math.min(
+              Number(t.loan.principal),
+              Number(t.loan.outstanding) + principalAddBack
+            );
         const wasForeclosedByThis =
           !t.loan.active && t.loan.foreclosedAt != null;
         // Undo the EMI recalculation this payment triggered. Restoring the
@@ -1191,11 +1286,85 @@ export async function DELETE(
                 asOf: new Date(),
               })
             : null;
+        // Equal principal. Deleting the instalment that last moved the due
+        // date on puts the date back, so that instalment is due again; and the
+        // instalment on file follows the restored balance.
+        //
+        // A payment that closed the loan cleared the due date altogether; it
+        // comes back as the date that payment settled to when it was the last
+        // instalment, else as the first date on the loan's grid from the
+        // payment on.
+        const epFreq = (t.loan.frequency ?? "MONTHLY") as LoanFrequency;
+        const isEqualPrincipal = t.loan.repaymentMode === "EQUAL_PRINCIPAL";
+        const epSlice = Number(t.loan.principalInstalment ?? 0);
+        const previousDue =
+          isEqualPrincipal && t.loan.nextDueDate
+            ? advanceByCycle(new Date(t.loan.nextDueDate), epFreq, -1)
+            : null;
+        const reopenedDue = (() => {
+          if (!isEqualPrincipal || !(newOutstanding > 0)) return null;
+          const settledTo = loanClass.entry?.periodTo ?? null;
+          if (previousDue) {
+            return settledTo && settledTo.getTime() === previousDue.getTime()
+              ? previousDue
+              : null;
+          }
+          if (t.loan.nextDueDate) return null;
+          const first =
+            t.loan.firstDueDate ?? advanceByCycle(new Date(t.loan.startedAt), epFreq, 1);
+          const from = settledTo ?? t.date;
+          const k = Math.max(0, cyclesBetween(first, from, epFreq));
+          const onGrid = advanceByCycle(new Date(first), epFreq, k);
+          // Within a few days of a grid date it is that instalment; past it,
+          // the next one.
+          return onGrid.getTime() >= from.getTime() - 5 * 86_400_000
+            ? onGrid
+            : advanceByCycle(new Date(first), epFreq, k + 1);
+        })();
+        const epDue = reopenedDue ?? t.loan.nextDueDate;
+        const epEntries =
+          isEqualPrincipal && epSlice > 0 && newOutstanding > 0 && epDue
+            ? await tx.loanLedgerEntry.findMany({
+                where: {
+                  loanId: t.loan.id,
+                  kind: "REPAYMENT",
+                  ...(loanClass.entry ? { id: { not: loanClass.entry.id } } : {}),
+                },
+                select: {
+                  paidAt: true,
+                  periodTo: true,
+                  interestAmount: true,
+                  principalAmount: true,
+                },
+              })
+            : null;
+        const epInstalment =
+          epEntries && epDue
+            ? equalPrincipalDue({
+                outstanding: newOutstanding,
+                annualRate: t.loan.interestRate ? Number(t.loan.interestRate) : 0,
+                principalInstalment: epSlice,
+                startedAt: t.loan.startedAt,
+                nextDueDate: epDue,
+                frequency: epFreq,
+                entries: epEntries.map((e) => ({
+                  paidAt: e.paidAt,
+                  periodTo: e.periodTo,
+                  interestAmount: Number(e.interestAmount),
+                  principalAmount: Number(e.principalAmount),
+                })),
+              }).total
+            : null;
         await tx.loan.update({
           where: { id: t.loan.id },
           data: {
             outstanding: newOutstanding,
-            ...(restoredEmi != null ? { emiAmount: restoredEmi } : {}),
+            ...(reopenedDue ? { nextDueDate: reopenedDue } : {}),
+            ...(epInstalment != null
+              ? { emiAmount: epInstalment }
+              : restoredEmi != null
+                ? { emiAmount: restoredEmi }
+                : {}),
             ...(wasForeclosedByThis && newOutstanding > 0
               ? { active: true, foreclosedAt: null }
               : {}),

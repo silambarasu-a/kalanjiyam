@@ -74,7 +74,7 @@ type LinkedLoan = {
   id: string;
   kind: string;
   direction: "BORROWED" | "LENT";
-  repaymentMode: "EMI" | "AD_HOC";
+  repaymentMode: "EMI" | "AD_HOC" | "EQUAL_PRINCIPAL";
   principal: number;
   outstanding: number;
   startedAt: string;

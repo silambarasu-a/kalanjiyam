@@ -33,6 +33,8 @@
 import {
   advanceByCycle,
   calculateEMI,
+  dailyBalanceInterest,
+  dayCount,
   monthsPerCycle,
   periodicRate,
   type LoanFrequency,
@@ -277,4 +279,178 @@ export function recalculatedEmi(args: {
   const cycles = remainingCycles(args.asOf, args.maturityAt, args.frequency);
   const emi = calculateEMI(args.outstanding, args.annualRate, cycles, args.frequency);
   return emi > 0 ? emi : null;
+}
+
+/**
+ * Whether an amount is the instalment on file, give or take 1% — a bank's
+ * rounding or day count, not a prepayment and not a part-payment.
+ */
+export function isInstalmentAmount(amount: number, instalment: number | null): boolean {
+  return (
+    instalment != null &&
+    instalment > 0 &&
+    amount >= instalment * 0.99 &&
+    amount <= instalment * 1.01
+  );
+}
+
+/** A repayment as the equal-principal accrual needs it: what it settled, and how much principal. */
+export type EqualPrincipalEntry = AccrualLedgerEntry & { principalAmount: number };
+
+/**
+ * Interest an EQUAL_PRINCIPAL loan has accrued and not yet settled, up to `to`.
+ *
+ * Runs from the accrual anchor (the date interest is settled to) on actual
+ * days over 365. A payment that went wholly to principal since then — an
+ * extra payment — settled no interest and so did not move the anchor; it is a
+ * step in the balance instead, and each side of it is charged on the balance
+ * as it stood.
+ */
+export function equalPrincipalAccrued(args: {
+  outstanding: number;
+  annualRate: number;
+  startedAt: Date;
+  nextDueDate: Date | null;
+  frequency: LoanFrequency;
+  entries: EqualPrincipalEntry[];
+  to: Date;
+}): { anchor: Date; days: number; interest: number } {
+  const anchor = accrualAnchor({
+    startedAt: args.startedAt,
+    nextDueDate: args.nextDueDate,
+    frequency: args.frequency,
+    entries: args.entries,
+  });
+  return {
+    anchor,
+    days: dayCount(anchor, args.to),
+    interest: dailyBalanceInterest({
+      outstanding: args.outstanding,
+      annualRate: args.annualRate,
+      from: anchor,
+      to: args.to,
+      payments: args.entries
+        .filter((e) => e.interestAmount <= 0 && e.principalAmount > 0)
+        .map((e) => ({ paidAt: e.paidAt, principal: e.principalAmount })),
+    }),
+  };
+}
+
+/**
+ * The instalment an EQUAL_PRINCIPAL loan owes on `nextDueDate`: one slice of
+ * principal (the whole balance on the last one) plus the interest unsettled by
+ * then. This is what goes on file as the loan's `emiAmount`.
+ */
+export function equalPrincipalDue(args: {
+  outstanding: number;
+  annualRate: number;
+  principalInstalment: number;
+  startedAt: Date;
+  nextDueDate: Date;
+  frequency: LoanFrequency;
+  entries: EqualPrincipalEntry[];
+}): { principal: number; interest: number; total: number } {
+  if (!(args.outstanding > 0) || !(args.principalInstalment > 0)) {
+    return { principal: 0, interest: 0, total: 0 };
+  }
+  const principal = round2(Math.min(args.outstanding, args.principalInstalment));
+  const { interest } = equalPrincipalAccrued({ ...args, to: args.nextDueDate });
+  return { principal, interest, total: round2(principal + interest) };
+}
+
+export type EqualPrincipalSplit = {
+  /** The payment is the instalment due on `nextDueDate`. */
+  scheduled: boolean;
+  interest: number;
+  principal: number;
+  /** Days of interest the split covers. */
+  days: number;
+  /** Accrued interest the payment did not cover. */
+  shortfall: number;
+  /** Paid over and above the balance and its interest. */
+  excess: number;
+};
+
+/**
+ * Split a payment on an EQUAL_PRINCIPAL loan.
+ *
+ * The contract fixes the principal in an instalment, not the instalment. So
+ * when the payment is the instalment that is due — the amount on file within
+ * 1%, landing in the back half of its cycle or later (the same test that rolls
+ * the due date) — the slice goes to principal and whatever else was paid is
+ * interest. The balance then follows the lender's schedule to the rupee
+ * however its day count or rounding differs from ours, and whichever day the
+ * debit actually lands on.
+ *
+ * An extra payment — one the user marked as on top of the schedule — goes
+ * wholly to principal, as a lender credits it: no interest is settled, and the
+ * instalment that follows carries the interest for the days before it at the
+ * higher balance (see `equalPrincipalAccrued`). One that would clear the whole
+ * balance is a payoff, not an extra, and settles its interest like any other.
+ *
+ * Anything else — a part-payment, an off-schedule amount — is applied like any
+ * other loan payment: the interest accrued and unsettled (`accrued`) first,
+ * the rest to principal.
+ */
+export function splitEqualPrincipalPayment(args: {
+  amount: number;
+  outstanding: number;
+  principalInstalment: number;
+  /** The instalment on file for `nextDueDate`: slice + the interest due then. */
+  instalment: number | null;
+  nextDueDate: Date | null;
+  frequency: LoanFrequency;
+  paidAt: Date;
+  /** Marked by the user as a payment on top of the schedule. */
+  extra: boolean;
+  /** Interest accrued and unsettled up to `paidAt`, and the days it spans. */
+  accrued: number;
+  days: number;
+}): EqualPrincipalSplit {
+  if (args.extra && args.amount < args.outstanding) {
+    return {
+      scheduled: false,
+      interest: 0,
+      principal: round2(args.amount),
+      days: 0,
+      shortfall: 0,
+      excess: 0,
+    };
+  }
+  const slice = round2(Math.min(args.outstanding, args.principalInstalment));
+  const scheduled =
+    args.nextDueDate != null &&
+    slice > 0 &&
+    args.amount >= slice &&
+    isInstalmentAmount(args.amount, args.instalment) &&
+    retiresScheduledInstalment({
+      amount: args.amount,
+      emiAmount: args.instalment ?? args.amount,
+      nextDueDate: args.nextDueDate,
+      frequency: args.frequency,
+      paidAt: args.paidAt,
+    });
+  if (scheduled && args.nextDueDate) {
+    return {
+      scheduled: true,
+      principal: slice,
+      interest: round2(args.amount - slice),
+      days: dayCount(
+        advanceByCycle(new Date(args.nextDueDate), args.frequency, -1),
+        args.nextDueDate,
+      ),
+      shortfall: 0,
+      excess: 0,
+    };
+  }
+  const interest = round2(Math.min(args.amount, args.accrued));
+  const towardsPrincipal = args.amount - interest;
+  return {
+    scheduled: false,
+    interest,
+    principal: round2(Math.min(args.outstanding, Math.max(0, towardsPrincipal))),
+    days: args.days,
+    shortfall: round2(Math.max(0, args.accrued - args.amount)),
+    excess: round2(Math.max(0, towardsPrincipal - args.outstanding)),
+  };
 }

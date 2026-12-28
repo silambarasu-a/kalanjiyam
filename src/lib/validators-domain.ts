@@ -950,7 +950,7 @@ const loanFrequencyEnum = z.enum([
   "YEARLY",
 ]);
 const loanDirectionEnum = z.enum(["BORROWED", "LENT"]);
-const loanRepaymentModeEnum = z.enum(["EMI", "AD_HOC"]);
+const loanRepaymentModeEnum = z.enum(["EMI", "AD_HOC", "EQUAL_PRINCIPAL"]);
 const loanInterestCadenceEnum = z.enum([
   "MONTHLY",
   "BIMONTHLY",
@@ -983,6 +983,10 @@ const loanFieldsSchema = z.object({
   interestRate: z.number().nonnegative().optional().nullable(),
   gstOnInterest: z.number().nonnegative().optional().nullable(),
   emiAmount: z.number().positive().optional().nullable(),
+  // EQUAL_PRINCIPAL loans: the principal every instalment repays. The routes
+  // fall back to principal ÷ tenure when it is left out, and drop it on every
+  // other kind of loan.
+  principalInstalment: z.number().positive().optional().nullable(),
   tenure: z.number().int().positive().optional().nullable(),
   frequency: loanFrequencyEnum.optional().default("MONTHLY"),
   interestCadence: loanInterestCadenceEnum.optional().nullable(),
@@ -1084,6 +1088,29 @@ export const loanCreateSchema = loanFieldsSchema
     message: "Ad-hoc loans have no fixed EMI",
     path: ["emiAmount"],
   })
+  // ── Equal principal ───────────────────────────────────────────────────
+  // A term-loan shape: a fixed slice of principal per instalment on the
+  // loan's own calendar. A card plan bills a fixed instalment on the card's
+  // statement cycle, so neither card form takes it.
+  .refine(
+    (d) =>
+      d.repaymentMode !== "EQUAL_PRINCIPAL" ||
+      (d.source !== "CARD_EMI" && d.kind !== "CREDIT_CARD_LOAN"),
+    {
+      message: "Card EMI plans are repaid as fixed instalments",
+      path: ["repaymentMode"],
+    },
+  )
+  .refine(
+    (d) =>
+      d.repaymentMode !== "EQUAL_PRINCIPAL" ||
+      d.principalInstalment != null ||
+      d.tenure != null,
+    {
+      message: "Enter the principal repaid each instalment, or the tenure",
+      path: ["principalInstalment"],
+    },
+  )
   .refine(
     (d) =>
       d.repaymentMode !== "AD_HOC" ||
@@ -1157,6 +1184,10 @@ export const loanPaymentSchema = z
     principalPortion: z.number().nonnegative().optional().nullable(),
     interestPortion: z.number().nonnegative().optional().nullable(),
     gstPortion: z.number().nonnegative().optional().nullable(),
+    // A payment on top of the schedule (a part-prepayment): it reduces the
+    // balance but the instalment that is due stays due, whatever the amount
+    // and whenever in the cycle it lands.
+    extraPayment: z.boolean().optional(),
     notes: z.string().trim().max(200).optional().nullable(),
   })
   // A manual override that adds up to more than was actually paid would be

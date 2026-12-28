@@ -1,13 +1,20 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
-import { splitPayment, type LoanFrequency } from "@/lib/loan-math";
+import {
+  advanceByCycle,
+  dayCount,
+  splitPayment,
+  type LoanFrequency,
+} from "@/lib/loan-math";
 import {
   accrualAnchor,
   applyPaymentBankStyle,
+  equalPrincipalAccrued,
   isEmiPrepayment,
   recalculatedEmi,
   remainingCycles,
+  retiresScheduledInstalment,
 } from "@/lib/loan-accrual";
 import { LoanLedgerKind } from "@/generated/prisma/client";
 
@@ -46,7 +53,12 @@ export async function GET(
       include: {
         ledgerEntries: {
           where: { kind: LoanLedgerKind.REPAYMENT },
-          select: { paidAt: true, periodTo: true, interestAmount: true },
+          select: {
+            paidAt: true,
+            periodTo: true,
+            interestAmount: true,
+            principalAmount: true,
+          },
         },
       },
     });
@@ -95,6 +107,8 @@ export async function GET(
         remainingCycles: null,
         excess: 0,
         shortfall: 0,
+        nextDueDate: loan.nextDueDate ? loan.nextDueDate.toISOString() : null,
+        equalPrincipal: null,
       });
     }
 
@@ -108,6 +122,68 @@ export async function GET(
         interestAmount: Number(e.interestAmount),
       })),
     });
+
+    // Equal principal: there is no EMI to split. The dialog needs the slice
+    // and the instalment on file to show a scheduled instalment the way /pay
+    // will record it (slice to principal, the rest interest), and the interest
+    // accrued on actual days for any other amount.
+    if (loan.repaymentMode === "EQUAL_PRINCIPAL") {
+      const slice =
+        Math.round(Math.min(outstanding, Number(loan.principalInstalment ?? 0)) * 100) / 100;
+      // Unsettled interest on the balance as it stood each day: an extra
+      // payment since the last instalment is a step down part-way through.
+      const { interest } = equalPrincipalAccrued({
+        outstanding,
+        annualRate,
+        startedAt: loan.startedAt,
+        nextDueDate: loan.nextDueDate,
+        frequency,
+        entries: loan.ledgerEntries.map((e) => ({
+          paidAt: e.paidAt,
+          periodTo: e.periodTo,
+          interestAmount: Number(e.interestAmount),
+          principalAmount: Number(e.principalAmount),
+        })),
+        to: asOf,
+      });
+      const cycleDays = loan.nextDueDate
+        ? dayCount(advanceByCycle(new Date(loan.nextDueDate), frequency, -1), loan.nextDueDate)
+        : null;
+      const principal = Math.min(outstanding, Math.max(0, amount - interest));
+      return NextResponse.json({
+        timeAware: true,
+        anchor: anchor.toISOString(),
+        days: dayCount(anchor, asOf),
+        cycleDays,
+        interest,
+        gst: 0,
+        principal,
+        outstanding,
+        newOutstanding: Math.max(0, outstanding - principal),
+        payoff: Math.round((outstanding + interest) * 100) / 100,
+        emiAmount: loan.emiAmount ? Number(loan.emiAmount) : null,
+        newEmi: null,
+        remainingCycles: null,
+        excess: 0,
+        shortfall: 0,
+        nextDueDate: loan.nextDueDate ? loan.nextDueDate.toISOString() : null,
+        equalPrincipal: {
+          slice,
+          instalment: loan.emiAmount ? Number(loan.emiAmount) : null,
+          // The timing half of "is this the instalment that is due" — the
+          // amount half is checked in the dialog as the user types.
+          inWindow:
+            loan.nextDueDate != null &&
+            retiresScheduledInstalment({
+              amount: 1,
+              emiAmount: 1,
+              nextDueDate: loan.nextDueDate,
+              frequency,
+              paidAt: asOf,
+            }),
+        },
+      });
+    }
 
     const split = applyPaymentBankStyle({
       amount,
@@ -133,6 +209,8 @@ export async function GET(
       newOutstanding,
       // What it would take to clear the loan on this date.
       payoff: Math.round((outstanding + split.interest + split.gst) * 100) / 100,
+      nextDueDate: loan.nextDueDate ? loan.nextDueDate.toISOString() : null,
+      equalPrincipal: null,
       emiAmount: loan.emiAmount ? Number(loan.emiAmount) : null,
       // Mirrors /pay: only a prepayment re-amortizes; a scheduled EMI keeps
       // the instalment on file.

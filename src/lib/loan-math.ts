@@ -225,6 +225,199 @@ export function loanTotals(
 }
 
 /**
+ * The schedule a loan really runs to when the instalment on file is higher
+ * than the one its tenure produces.
+ *
+ * A bank's EMI need not be the formula's: ₹2,914 on ₹2,00,000 at 6.5% clears
+ * in 87 instalments although the loan's maturity is 114 away. Counting the
+ * instalments paid as `tenure − left`, or quoting the interest of the
+ * formula's schedule, then describes a loan nobody is repaying — a loan
+ * entered today reads "27 of 114 EMIs paid".
+ *
+ * Returns the walk from the original principal at `emi` when it clears at
+ * least two instalments ahead of the tenure, and null otherwise. A
+ * bank-rounded EMI moves the walk by one instalment at most, and an EMI too
+ * small for the tenure leaves the tenure as the only count there is.
+ */
+export function earlyPayoffSchedule(
+  principal: number,
+  annualRate: number,
+  emi: number,
+  tenureCycles: number,
+  frequency: LoanFrequency = "MONTHLY",
+  gstOnInterestPct: number | null = null
+): AmortRow[] | null {
+  if (principal <= 0 || emi <= 0 || tenureCycles <= 2) return null;
+  const rows = amortizationScheduleFixedEmi(
+    principal,
+    annualRate,
+    emi,
+    frequency,
+    gstOnInterestPct
+  );
+  return rows.length > 0 && rows.length < tenureCycles - 1 ? rows : null;
+}
+
+/** Interest, GST and the total outflow of a schedule on `principal`. */
+export function scheduleTotals(
+  principal: number,
+  rows: AmortRow[]
+): { totalInterest: number; totalGst: number; totalPayable: number } {
+  const totalInterest = round2(rows.reduce((s, r) => s + r.interest, 0));
+  const totalGst = round2(rows.reduce((s, r) => s + r.gst, 0));
+  return {
+    totalInterest,
+    totalGst,
+    totalPayable: round2(principal + totalInterest + totalGst),
+  };
+}
+
+// ── Equal principal repayment ───────────────────────────────────────────────
+//
+// The other shape a bank term loan takes: every instalment repays the same
+// slice of principal, and on top of it the simple interest that accrued on the
+// balance over the cycle's actual days (rate × days / 365, to the rupee). The
+// instalment is therefore different every cycle and falls through the life of
+// the loan — ₹2,914, ₹2,941, ₹2,895 … ₹1,813 on a ₹2,06,446 balance repaid
+// ₹1,811 at a time at 6.5%. There is no EMI to amortize; the functions below
+// replace `calculateEMI` / `amortizationSchedule` for such a loan.
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Whole calendar days from `from` to `to`, floored at 0. */
+export function dayCount(from: Date, to: Date): number {
+  return Math.max(0, Math.round((to.getTime() - from.getTime()) / DAY_MS));
+}
+
+/**
+ * Simple interest on `outstanding` for the actual days between two dates, on a
+ * 365-day year (a leap February still divides by 365), rounded to the rupee
+ * the way a bank's schedule states it.
+ */
+export function dailyInterest(
+  outstanding: number,
+  annualRate: number,
+  from: Date,
+  to: Date
+): number {
+  if (!(outstanding > 0) || !(annualRate > 0)) return 0;
+  return Math.round((outstanding * (annualRate / 100) * dayCount(from, to)) / 365);
+}
+
+/**
+ * Interest from `from` to `to` on a balance that was paid down part-way
+ * through: every stretch is charged on the balance as it stood, which is how
+ * a lender bills the cycle an extra payment lands in. `outstanding` is the
+ * balance now, after every payment listed; with none this is `dailyInterest`.
+ */
+export function dailyBalanceInterest(args: {
+  outstanding: number;
+  annualRate: number;
+  from: Date;
+  to: Date;
+  payments?: { paidAt: Date; principal: number }[];
+}): number {
+  if (!(args.annualRate > 0)) return 0;
+  const since = (args.payments ?? [])
+    .filter((p) => p.principal > 0 && p.paidAt.getTime() > args.from.getTime())
+    .sort((a, b) => a.paidAt.getTime() - b.paidAt.getTime());
+  // The balance at `from`: today's, plus everything repaid since.
+  let balance = args.outstanding + since.reduce((s, p) => s + p.principal, 0);
+  let cursor = args.from;
+  let rupeeDays = 0;
+  for (const p of since) {
+    if (p.paidAt.getTime() > args.to.getTime()) break;
+    rupeeDays += Math.max(0, balance) * dayCount(cursor, p.paidAt);
+    balance -= p.principal;
+    cursor = p.paidAt;
+  }
+  rupeeDays += Math.max(0, balance) * dayCount(cursor, args.to);
+  return Math.round((rupeeDays * (args.annualRate / 100)) / 365);
+}
+
+/** The slice a loan repays each instalment when none was given: principal ÷ tenure, rounded up. */
+export function defaultPrincipalInstalment(
+  principal: number,
+  tenureCycles: number | null
+): number | null {
+  if (!(principal > 0) || !tenureCycles || tenureCycles <= 0) return null;
+  return Math.ceil(principal / tenureCycles);
+}
+
+/**
+ * The instalment due on `dueDate`: one slice of principal (the whole balance
+ * on the last one) plus the interest of the cycle that date closes.
+ */
+export function equalPrincipalInstalment(args: {
+  outstanding: number;
+  annualRate: number;
+  principalInstalment: number;
+  frequency: LoanFrequency;
+  dueDate: Date;
+}): { principal: number; interest: number; total: number } {
+  if (!(args.outstanding > 0) || !(args.principalInstalment > 0)) {
+    return { principal: 0, interest: 0, total: 0 };
+  }
+  const principal = round2(Math.min(args.outstanding, args.principalInstalment));
+  const interest = dailyInterest(
+    args.outstanding,
+    args.annualRate,
+    advanceByCycle(new Date(args.dueDate), args.frequency, -1),
+    args.dueDate
+  );
+  return { principal, interest, total: round2(principal + interest) };
+}
+
+/**
+ * Every instalment left on an equal-principal loan, dated: row 1 falls on
+ * `firstDue`, each later row one cycle on, until the balance clears.
+ */
+export function equalPrincipalSchedule(args: {
+  outstanding: number;
+  annualRate: number;
+  principalInstalment: number;
+  frequency: LoanFrequency;
+  firstDue: Date;
+  /**
+   * The interest of the first instalment when it is not simply one full cycle
+   * on the balance — an extra payment landed in the cycle, or interest is
+   * already settled part-way into it.
+   */
+  firstInterest?: number;
+  maxCycles?: number;
+}): (AmortRow & { dueDate: Date })[] {
+  const rows: (AmortRow & { dueDate: Date })[] = [];
+  if (!(args.outstanding > 0) || !(args.principalInstalment > 0)) return rows;
+  if (Number.isNaN(args.firstDue.getTime())) return rows;
+  let balance = round2(args.outstanding);
+  for (let c = 1; c <= (args.maxCycles ?? 1200) && balance > 0; c++) {
+    const dueDate = advanceByCycle(new Date(args.firstDue), args.frequency, c - 1);
+    const inst = equalPrincipalInstalment({
+      outstanding: balance,
+      annualRate: args.annualRate,
+      principalInstalment: args.principalInstalment,
+      frequency: args.frequency,
+      dueDate,
+    });
+    const closing = round2(Math.max(0, balance - inst.principal));
+    const interest =
+      c === 1 && args.firstInterest != null ? args.firstInterest : inst.interest;
+    rows.push({
+      cycle: c,
+      opening: balance,
+      interest,
+      principal: inst.principal,
+      gst: 0,
+      totalPaid: round2(inst.principal + interest),
+      closing,
+      dueDate,
+    });
+    balance = closing;
+  }
+  return rows;
+}
+
+/**
  * Walk the schedule and count how many EMI cycles the current
  * outstanding has already amortized — used to skip past-paid rows for
  * loans flagged `isExisting`.

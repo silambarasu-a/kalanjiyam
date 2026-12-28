@@ -8,7 +8,11 @@ import {
   amortizationSchedule,
   amortizationScheduleFixedEmi,
   calculateEMI,
+  cyclesBetween,
+  earlyPayoffSchedule,
+  equalPrincipalSchedule,
   loanTotals,
+  scheduleTotals,
   splitPayment,
   advanceByCycle,
   type LoanFrequency,
@@ -16,6 +20,8 @@ import {
 import {
   accrualAnchor,
   accrueCycleInterest,
+  equalPrincipalAccrued,
+  equalPrincipalDue,
   remainingCycles,
 } from "@/lib/loan-accrual";
 import {
@@ -132,12 +138,16 @@ export default async function LoanDetailPage({
 
   const isLent = loan.direction === "LENT";
   const isAdHoc = loan.repaymentMode === "AD_HOC";
+  // Equal principal: a fixed slice of principal every instalment plus the
+  // interest of the cycle, so there is no EMI — `emiAmount` holds the
+  // instalment coming up.
+  const isEqualPrincipal = loan.repaymentMode === "EQUAL_PRINCIPAL";
+  const principalSlice =
+    loan.principalInstalment != null ? Number(loan.principalInstalment) : 0;
   const counterparty = counterpartyName(loan);
 
   const principal = Number(loan.principal);
   const outstanding = Number(loan.outstanding);
-  const paid = Math.max(0, principal - outstanding);
-  const pct = principal > 0 ? Math.min(100, (paid / principal) * 100) : 0;
   const totalRepaid = payments
     .filter((p) => (isLent ? p.type === "INCOME" : p.type === "EXPENSE"))
     .reduce((s, p) => s + Number(p.amount), 0);
@@ -153,6 +163,15 @@ export default async function LoanDetailPage({
     (s, e) => s + Number(e.principalAmount),
     0,
   );
+  // What the repayments are measured against. The principal — except on an
+  // equal-principal loan whose balance was raised above it (interest added
+  // before the instalments begin): there it is everything being repaid, or
+  // the progress bar would sit at zero until that interest was paid down.
+  const repayBase = isEqualPrincipal
+    ? Math.max(principal, principalSettled + outstanding)
+    : principal;
+  const paid = Math.max(0, repayBase - outstanding);
+  const pct = repayBase > 0 ? Math.min(100, (paid / repayBase) * 100) : 0;
   const interestEstimate = isAdHoc
     ? interestExpectedSince({
         startedAt: loan.startedAt,
@@ -227,22 +246,101 @@ export default async function LoanDetailPage({
   // calendar-count re-amortization only when the stored EMI can't amortize
   // the balance at all (mis-entered EMI below the per-cycle interest).
   const fixedEmiSchedule =
-    hasSchedule && outstanding > 0
+    hasSchedule && outstanding > 0 && !isEqualPrincipal
       ? amortizationScheduleFixedEmi(outstanding, rate, emi, freq, gstPct)
       : [];
-  const fullSchedule =
-    fixedEmiSchedule.length > 0
+  // Equal principal: one slice per instalment from the next due date on, each
+  // with the interest of its own cycle's days. The first carries whatever is
+  // unsettled by its due date — after an extra payment that is not one plain
+  // cycle on today's balance — which is the instalment on file.
+  const equalPrincipalEntries = repaymentEntries.map((e) => ({
+    paidAt: e.paidAt,
+    periodTo: e.periodTo,
+    interestAmount: Number(e.interestAmount),
+    principalAmount: Number(e.principalAmount),
+  }));
+  const equalPrincipalRows =
+    isEqualPrincipal && hasSchedule && outstanding > 0 && principalSlice > 0
+      ? equalPrincipalSchedule({
+          outstanding,
+          annualRate: rate,
+          principalInstalment: principalSlice,
+          frequency: freq,
+          firstDue: loan.nextDueDate ?? advanceByCycle(new Date(loan.startedAt), freq, 1),
+          firstInterest: loan.nextDueDate
+            ? equalPrincipalDue({
+                outstanding,
+                annualRate: rate,
+                principalInstalment: principalSlice,
+                startedAt: loan.startedAt,
+                nextDueDate: loan.nextDueDate,
+                frequency: freq,
+                entries: equalPrincipalEntries,
+              }).interest
+            : undefined,
+        })
+      : [];
+  const fullSchedule = isEqualPrincipal
+    ? equalPrincipalRows
+    : fixedEmiSchedule.length > 0
       ? fixedEmiSchedule
       : hasSchedule && outstanding > 0
         ? amortizationSchedule(outstanding, rate, calendarCyclesRemaining, freq, gstPct)
         : [];
-  const cyclesRemaining =
-    fixedEmiSchedule.length > 0 ? fixedEmiSchedule.length : calendarCyclesRemaining;
-  const cyclesPaid = Math.max(0, tenure - cyclesRemaining);
+  const cyclesRemaining = isEqualPrincipal
+    ? equalPrincipalRows.length
+    : fixedEmiSchedule.length > 0
+      ? fixedEmiSchedule.length
+      : calendarCyclesRemaining;
+  // An EMI on file above the one the tenure produces (a bank's own figure)
+  // clears the loan before its maturity. The instalment count and the lifetime
+  // cost then come from that EMI, not from the tenure — else a loan nobody
+  // has paid into yet reads "cycle 28 of 114".
+  const earlyPayoff =
+    hasSchedule && !isEqualPrincipal
+      ? earlyPayoffSchedule(principal, rate, emi, tenure, freq, gstPct)
+      : null;
+  // Equal principal counts the instalments retired off the due date — it has
+  // moved one cycle on from the first for each — because the balance can sit
+  // above the principal and so says nothing reliable about how many are paid.
+  const equalPrincipalPaid =
+    isEqualPrincipal && loan.nextDueDate
+      ? Math.max(
+          0,
+          cyclesBetween(
+            loan.firstDueDate ?? advanceByCycle(new Date(loan.startedAt), freq, 1),
+            loan.nextDueDate,
+            freq,
+          ),
+        )
+      : 0;
+  const plannedCycles = isEqualPrincipal
+    ? equalPrincipalPaid + cyclesRemaining
+    : earlyPayoff
+      ? earlyPayoff.length
+      : tenure;
+  const cyclesPaid = isEqualPrincipal
+    ? equalPrincipalPaid
+    : Math.max(0, plannedCycles - cyclesRemaining);
   // The contract as originally written — what the loan was quoted to cost.
-  const lifetime = hasSchedule
-    ? loanTotals(principal, rate, tenure, freq, gstPct)
-    : null;
+  // An equal-principal loan has no closed-form quote: it is what has been
+  // paid plus the instalments still to come.
+  const lifetime = !hasSchedule
+    ? null
+    : isEqualPrincipal
+      ? (() => {
+          const interest = repaymentEntries.reduce((s, e) => s + Number(e.interestAmount), 0);
+          const left = scheduleTotals(outstanding, equalPrincipalRows);
+          return {
+            totalInterest: Math.round((interest + left.totalInterest) * 100) / 100,
+            totalGst: 0,
+            totalPayable:
+              Math.round((principalSettled + interest + left.totalPayable) * 100) / 100,
+          };
+        })()
+      : earlyPayoff
+        ? scheduleTotals(principal, earlyPayoff)
+        : loanTotals(principal, rate, tenure, freq, gstPct);
   // Recorded, not projected: what actually left the account as interest. The
   // old figure summed the first N rows of a schedule that assumed every
   // payment landed exactly on its due date for exactly the formula amount.
@@ -267,6 +365,26 @@ export default async function LoanDetailPage({
               interestAmount: Number(e.interestAmount),
             })),
           });
+          // Equal principal accrues on actual days over 365, on the balance
+          // as it stood each day, as /pay does.
+          if (isEqualPrincipal) {
+            const accrued = equalPrincipalAccrued({
+              outstanding,
+              annualRate: rate,
+              startedAt: loan.startedAt,
+              nextDueDate: loan.nextDueDate,
+              frequency: freq,
+              entries: equalPrincipalEntries,
+              to: new Date(),
+            });
+            return {
+              anchor,
+              days: accrued.days,
+              cycleDays: 0,
+              fraction: 0,
+              interest: accrued.interest,
+            };
+          }
           return {
             anchor,
             ...accrueCycleInterest({
@@ -352,7 +470,7 @@ export default async function LoanDetailPage({
         balance: back,
         payment: Number(e.amount),
       });
-      back = Math.min(principal, back + Number(e.principalAmount));
+      back = Math.min(repayBase, back + Number(e.principalAmount));
     }
     balanceSeries.push({
       date: loan.startedAt.toISOString(),
@@ -445,6 +563,8 @@ export default async function LoanDetailPage({
                 source: loan.source,
                 direction: loan.direction,
                 repaymentMode: loan.repaymentMode,
+                principalInstalment:
+                  loan.principalInstalment != null ? Number(loan.principalInstalment) : null,
                 lender: loan.lender,
                 lenderContact: loan.lenderContact,
                 borrowerContact: loan.borrowerContact,
@@ -583,12 +703,24 @@ export default async function LoanDetailPage({
               <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
                 {isLent
                   ? `${formatINR(paid)} recovered of ${formatINR(principal)} lent to ${counterparty}`
-                  : `${formatINR(paid)} paid of ${formatINR(principal)}`}
+                  : `${formatINR(paid)} paid of ${formatINR(repayBase)}`}
               </div>
               {hasSchedule && (
                 <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
-                  Cycle {Math.min(tenure, cyclesPaid + 1)} of {tenure}
+                  Cycle {Math.min(plannedCycles, cyclesPaid + 1)} of {plannedCycles}
                   {cyclesRemaining > 0 ? ` · ${cyclesRemaining} left` : ""}
+                </div>
+              )}
+              {isEqualPrincipal && hasSchedule && principalSlice > 0 && (
+                <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
+                  {formatINR(principalSlice)} of principal every instalment, plus
+                  the interest for the days
+                </div>
+              )}
+              {earlyPayoff && (
+                <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
+                  {formatINR(emi)} clears it in {plannedCycles} EMIs, ahead of
+                  the {tenure} of its tenure
                 </div>
               )}
             </div>
@@ -611,7 +743,11 @@ export default async function LoanDetailPage({
             ) : (
               <SubStat
                 label={
-                  loan.emiAmount != null ? `${FREQUENCY_LABEL[freqKey]} EMI` : "EMI"
+                  isEqualPrincipal
+                    ? "Next instalment"
+                    : loan.emiAmount != null
+                      ? `${FREQUENCY_LABEL[freqKey]} EMI`
+                      : "EMI"
                 }
                 value={loan.emiAmount != null ? formatINR(Number(loan.emiAmount)) : "—"}
               />
@@ -698,7 +834,11 @@ export default async function LoanDetailPage({
             hint={
               lifetime.totalGst > 0
                 ? `incl. ₹${Math.round(lifetime.totalGst)} GST`
-                : "As originally scheduled"
+                : isEqualPrincipal
+                  ? "Paid so far and what is left"
+                  : earlyPayoff
+                    ? `At the ${formatINR(emi)} EMI on file`
+                    : "As originally scheduled"
             }
             tone="loss"
           />
@@ -717,7 +857,7 @@ export default async function LoanDetailPage({
             value={formatINR(interestRemainingEst)}
             hint={
               cyclesRemaining > 0
-                ? `${cyclesRemaining} EMI${cyclesRemaining === 1 ? "" : "s"} left`
+                ? `${cyclesRemaining} ${isEqualPrincipal ? "instalment" : "EMI"}${cyclesRemaining === 1 ? "" : "s"} left`
                 : "Loan complete"
             }
             tone={cyclesRemaining > 0 ? "muted" : "gain"}
@@ -758,7 +898,8 @@ export default async function LoanDetailPage({
                 </h2>
                 <p className="mt-0.5 text-xs text-muted-foreground">
                   Pay off the {formatINR(outstanding)} outstanding today and
-                  skip the remaining {cyclesRemaining} EMI
+                  skip the remaining {cyclesRemaining}{" "}
+                  {isEqualPrincipal ? "instalment" : "EMI"}
                   {cyclesRemaining === 1 ? "" : "s"}.
                 </p>
               </div>
@@ -789,7 +930,7 @@ export default async function LoanDetailPage({
               </p>
             </div>
             <div className="text-right text-xs text-muted-foreground tabular-nums">
-              {formatINR(paid)} of {formatINR(principal)} repaid
+              {formatINR(paid)} of {formatINR(repayBase)} repaid
             </div>
           </div>
           <div className="mt-3 min-w-0">
@@ -825,6 +966,12 @@ export default async function LoanDetailPage({
               label="GST on interest"
               value={`${Number(loan.gstOnInterest)}%`}
             />
+          )}
+          {isEqualPrincipal && (
+            <Row label="Repayment" value="Equal principal" />
+          )}
+          {isEqualPrincipal && principalSlice > 0 && (
+            <Row label="Principal per instalment" value={formatINR(principalSlice)} />
           )}
           <Row label="Started on" value={formatDate(loan.startedAt)} />
           {loan.firstDueDate && (
@@ -955,9 +1102,17 @@ export default async function LoanDetailPage({
       {upcomingPreview.length > 0 && (
         <section className="rounded-lg border bg-card">
           <header className="px-5 py-3 border-b">
-            <h2 className="text-sm font-semibold">Upcoming EMIs</h2>
+            <h2 className="text-sm font-semibold">
+              {isEqualPrincipal ? "Upcoming instalments" : "Upcoming EMIs"}
+            </h2>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              {fixedEmiSchedule.length > 0
+              {isEqualPrincipal
+                ? `${formatINR(outstanding)} outstanding, repaid ${formatINR(principalSlice)} at a time plus the interest for each cycle's days — ${cyclesRemaining} payment${cyclesRemaining === 1 ? "" : "s"} left${
+                    equalPrincipalRows.length > 0
+                      ? `, the last on ${formatDate(equalPrincipalRows[equalPrincipalRows.length - 1].dueDate)}`
+                      : ""
+                  }`
+                : fixedEmiSchedule.length > 0
                 ? `${formatINR(outstanding)} outstanding at the current ${formatINR(emi)} EMI — ${cyclesRemaining} payment${cyclesRemaining === 1 ? "" : "s"} left`
                 : `Reducing-balance schedule re-amortized from ${formatINR(outstanding)} over the ${cyclesRemaining} cycle${cyclesRemaining === 1 ? "" : "s"} to maturity`}
             </p>
@@ -972,7 +1127,9 @@ export default async function LoanDetailPage({
                   <th className="px-5 py-2 text-right">Principal</th>
                   <th className="px-5 py-2 text-right">Interest</th>
                   {gstPct ? <th className="px-5 py-2 text-right">GST</th> : null}
-                  <th className="px-5 py-2 text-right">EMI</th>
+                  <th className="px-5 py-2 text-right">
+                    {isEqualPrincipal ? "Instalment" : "EMI"}
+                  </th>
                   <th className="px-5 py-2 text-right">Closing</th>
                 </tr>
               </thead>
@@ -1010,7 +1167,8 @@ export default async function LoanDetailPage({
           </div>
           {moreCycles > 0 && (
             <p className="border-t px-5 py-2 text-center text-[11px] text-muted-foreground">
-              + {moreCycles} more EMI{moreCycles === 1 ? "" : "s"} until the
+              + {moreCycles} more {isEqualPrincipal ? "instalment" : "EMI"}
+              {moreCycles === 1 ? "" : "s"} until the
               balance clears
             </p>
           )}

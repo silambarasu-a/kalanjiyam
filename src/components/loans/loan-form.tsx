@@ -17,9 +17,13 @@ import { fundingSourceIds, fundingSourceValue } from "@/lib/funding-sources";
 import { mutateBalances } from "@/lib/mutate-balances";
 import {
   advanceByCycle,
+  amortizationScheduleFixedEmi,
   cyclesBetween,
+  defaultPrincipalInstalment,
+  equalPrincipalSchedule,
   loanTotals,
   monthsPerCycle,
+  scheduleTotals,
   type LoanFrequency,
 } from "@/lib/loan-math";
 import {
@@ -114,7 +118,9 @@ export type EditingLoan = {
   kind: LoanKind;
   source: "BANK" | "HAND_FORMAL" | "CARD_EMI";
   direction: "BORROWED" | "LENT";
-  repaymentMode: "EMI" | "AD_HOC";
+  repaymentMode: "EMI" | "AD_HOC" | "EQUAL_PRINCIPAL";
+  /** Equal-principal loans: the principal every instalment repays. */
+  principalInstalment: number | null;
   lender: string;
   lenderContact: { id: string; name: string } | null;
   borrowerContact: { id: string; name: string } | null;
@@ -208,10 +214,15 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
   // Money you lend is always settled ad-hoc. A borrowed hand loan can go either
   // way, so the user picks — informal borrowing is often interest-only for
   // months with the principal repaid whenever it's possible.
-  const [repaymentMode, setRepaymentMode] = useState<"EMI" | "AD_HOC">(
-    editingLoan?.repaymentMode ?? (isLent ? "AD_HOC" : "EMI"),
-  );
+  const [repaymentMode, setRepaymentMode] = useState<
+    "EMI" | "AD_HOC" | "EQUAL_PRINCIPAL"
+  >(editingLoan?.repaymentMode ?? (isLent ? "AD_HOC" : "EMI"));
   const adHoc = isLent || repaymentMode === "AD_HOC";
+  // Equal principal: the loan repays this much principal every instalment and
+  // the interest on top, so the slice — not an EMI — is what gets entered.
+  const [principalInstalment, setPrincipalInstalment] = useState(
+    numStr(editingLoan?.principalInstalment),
+  );
   const [interestCadence, setInterestCadence] = useState<LoanInterestCadence | "">(
     editingLoan?.interestCadence ?? (isLent ? "MONTHLY" : ""),
   );
@@ -311,12 +322,22 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
 
   // Live EMI preview based on principal + rate + tenure, using the standard
   // reducing-balance formula. The user can still override emiAmount
-  // explicitly (some bank quotes round differently).
+  // explicitly: a bank's EMI is the one that gets charged, and it need not be
+  // the formula's (rounding, or an EMI set to clear the loan before its
+  // maturity). The preview then describes the loan at the EMI typed — what it
+  // costs and how many instalments it takes — with the formula's EMI
+  // alongside. `cycles` is 0 when the typed EMI cannot cover the interest.
   //
   // Never shown for an ad-hoc loan: an amortization table is a fiction when the
-  // two parties agreed only a rate and a cadence.
+  // two parties agreed only a rate and a cadence. Nor for an equal-principal
+  // loan, which has no EMI — it gets its own preview below.
+  const equalPrincipal =
+    !adHoc &&
+    repaymentMode === "EQUAL_PRINCIPAL" &&
+    source !== "CARD_EMI" &&
+    kind !== "CREDIT_CARD_LOAN";
   const preview = useMemo(() => {
-    if (adHoc) return null;
+    if (adHoc || equalPrincipal) return null;
     const p = Number(principal);
     const r = Number(interestRate);
     const t = Number(tenure);
@@ -327,8 +348,20 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
     if (!p || !t || !Number.isFinite(r) || r < 0) return null;
     const totals = loanTotals(p, r, t, frequency, gst);
     if (!totals.emi) return null;
-    return totals;
-  }, [adHoc, principal, interestRate, tenure, gstOnInterest, frequency, source, kind]);
+    const standard = { ...totals, standardEmi: totals.emi, typed: false, cycles: t };
+    const own = Number(emiAmount);
+    if (!emiAmount || !Number.isFinite(own) || own <= 0 || own === totals.emi) {
+      return standard;
+    }
+    const rows = amortizationScheduleFixedEmi(p, r, own, frequency, gst);
+    return {
+      ...scheduleTotals(p, rows),
+      emi: own,
+      standardEmi: totals.emi,
+      typed: true,
+      cycles: rows.length,
+    };
+  }, [adHoc, equalPrincipal, principal, interestRate, tenure, gstOnInterest, frequency, source, kind, emiAmount]);
 
   // Simple interest for one cadence period on the entered principal — a
   // ballpark so the user can sanity-check the rate, explicitly not a schedule.
@@ -363,6 +396,50 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
     return Number.isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10);
   }, [takesFirstDue, tenure, startedAt, firstDue, frequency]);
 
+  // When the EMI typed in clears the loan, where its instalments are dated on
+  // the loan's own calendar.
+  const payoffOn = useMemo(() => {
+    if (!preview?.typed || preview.cycles < 1 || !takesFirstDue || !startedAt) return null;
+    const d = firstDue
+      ? advanceByCycle(new Date(firstDue), frequency, preview.cycles - 1)
+      : advanceByCycle(new Date(startedAt), frequency, preview.cycles);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }, [preview, takesFirstDue, startedAt, firstDue, frequency]);
+
+  // Equal principal: what is being repaid (the balance when the loan is
+  // already running, else the principal), the slice per instalment — as typed,
+  // or the balance spread over the tenure — and the dated schedule that makes.
+  const epBalance =
+    (editing || isExisting) && outstanding !== "" ? Number(outstanding) : Number(principal);
+  const epDefaultSlice = equalPrincipal
+    ? defaultPrincipalInstalment(epBalance, tenure ? Number(tenure) : null)
+    : null;
+  const epPreview = useMemo(() => {
+    if (!equalPrincipal) return null;
+    const slice = principalInstalment ? Number(principalInstalment) : epDefaultSlice;
+    const r = Number(interestRate) || 0;
+    if (!(epBalance > 0) || !slice || !(slice > 0) || !startedAt) return null;
+    const first = firstDue
+      ? new Date(firstDue)
+      : advanceByCycle(new Date(startedAt), frequency, 1);
+    const rows = equalPrincipalSchedule({
+      outstanding: epBalance,
+      annualRate: r,
+      principalInstalment: slice,
+      frequency,
+      firstDue: first,
+    });
+    if (rows.length === 0) return null;
+    return {
+      slice,
+      cycles: rows.length,
+      first: rows[0].totalPaid,
+      last: rows[rows.length - 1].totalPaid,
+      lastOn: rows[rows.length - 1].dueDate,
+      ...scheduleTotals(epBalance, rows),
+    };
+  }, [equalPrincipal, principalInstalment, epDefaultSlice, interestRate, epBalance, startedAt, firstDue, frequency]);
+
   // Only the tenure is stored, so a maturity date typed here is read back
   // into it — a sanction letter usually gives the date, not the count.
   function onLastEmiChange(iso: string) {
@@ -392,7 +469,7 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
     0
   );
 
-  const effectiveEmi = emiAmount ? Number(emiAmount) : preview?.emi ?? null;
+  const effectiveEmi = emiAmount ? Number(emiAmount) : preview?.standardEmi ?? null;
 
   // Charges total + disbursed amount preview. Filtered breakdown drops
   // empty/zero rows so the API only sees real entries.
@@ -478,7 +555,18 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
           : lender.trim();
       const payload = {
         kind,
-        ...(editing ? {} : { source, direction, repaymentMode: adHoc ? "AD_HOC" : "EMI" }),
+        // A loan can be switched between the two instalment schedules after
+        // it exists, so those two always say which they are; a bullet loan
+        // stays what it is and an edit leaves the mode out.
+        ...(editing
+          ? adHoc
+            ? {}
+            : { repaymentMode: equalPrincipal ? "EQUAL_PRINCIPAL" : "EMI" }
+          : {
+              source,
+              direction,
+              repaymentMode: adHoc ? "AD_HOC" : equalPrincipal ? "EQUAL_PRINCIPAL" : "EMI",
+            }),
         lender: submittedLender,
         // The contact goes on whichever side of the loan it belongs to. Sending
         // the wrong one is a 400 — the API refuses to put a lent loan on the
@@ -493,7 +581,12 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
         // GST, a fixed EMI, and upfront charges are all bank constructs. The
         // server clamps these too; sending null keeps the two in agreement.
         gstOnInterest: adHoc ? null : gstOnInterest ? Number(gstOnInterest) : null,
-        emiAmount: adHoc ? null : effectiveEmi ?? null,
+        emiAmount: adHoc || equalPrincipal ? null : effectiveEmi ?? null,
+        principalInstalment: equalPrincipal
+          ? principalInstalment
+            ? Number(principalInstalment)
+            : null
+          : null,
         tenure: tenure ? Number(tenure) : null,
         frequency: adHoc ? "MONTHLY" : frequency,
         interestCadence: adHoc ? interestCadence || null : undefined,
@@ -734,6 +827,17 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
                   label: "Fixed EMI",
                   hint: "A set instalment on a schedule, split by the reducing-balance formula.",
                 },
+                // A term loan whose instalment falls every cycle. Not a card
+                // loan: that bills a fixed instalment on the statement cycle.
+                ...(kind === "CREDIT_CARD_LOAN"
+                  ? []
+                  : [
+                      {
+                        value: "EQUAL_PRINCIPAL" as const,
+                        label: "Equal principal — the instalment falls each time",
+                        hint: "Every instalment repays the same amount of principal plus the interest for the days on the balance. The bank's schedule shows a different amount each month.",
+                      },
+                    ]),
                 {
                   value: "AD_HOC" as const,
                   label:
@@ -753,7 +857,12 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
                   name="repaymentMode"
                   className="mt-0.5"
                   checked={repaymentMode === opt.value}
-                  disabled={editing}
+                  // Once the loan exists it can move between the two
+                  // instalment schedules, but not into or out of bullet.
+                  disabled={
+                    editing &&
+                    (opt.value === "AD_HOC" || editingLoan?.repaymentMode === "AD_HOC")
+                  }
                   onChange={() => setRepaymentMode(opt.value)}
                 />
                 <span className="text-xs">
@@ -767,8 +876,9 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
           </div>
           {editing && (
             <p className="mt-2 text-[11px] text-muted-foreground">
-              Can&apos;t be changed once the loan exists — it would strand the
-              payments already recorded against it.
+              {editingLoan?.repaymentMode === "AD_HOC"
+                ? "Can't be changed once the loan exists — it would strand the payments already recorded against it."
+                : "A fixed EMI and equal principal can be swapped — the payments already recorded stay as they are. A loan can't become a bullet loan once it exists."}
             </p>
           )}
         </fieldset>
@@ -843,13 +953,25 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
             onChange={(e) => setTenure(e.target.value)}
           />
         </label>
-        {!adHoc && (
+        {equalPrincipal && (
+          <label className="block">
+            <span className="text-xs font-medium">Principal per EMI (₹)</span>
+            <AmountInput
+              value={principalInstalment}
+              onChange={setPrincipalInstalment}
+              placeholder={epDefaultSlice ? String(epDefaultSlice) : "Auto"}
+            />
+          </label>
+        )}
+        {!adHoc && !equalPrincipal && (
           <label className="block">
             <span className="text-xs font-medium">EMI amount (₹)</span>
             <AmountInput
               value={emiAmount}
               onChange={setEmiAmount}
-              placeholder={preview?.emi ? String(Math.round(preview.emi)) : "Auto"}
+              placeholder={
+                preview?.standardEmi ? String(Math.round(preview.standardEmi)) : "Auto"
+              }
             />
           </label>
         )}
@@ -868,6 +990,15 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
               cadence only sets when it&apos;s next due.
             </>
           )
+        ) : equalPrincipal ? (
+          <>
+            The principal every instalment repays; the interest for the days
+            on the balance is added to it. Leave it blank to spread the balance
+            evenly over the tenure.
+            {tenure && frequency !== "MONTHLY" && totalLoanMonths > 0 && (
+              <> · {tenure} {tenureUnit} = {totalLoanMonths} months total</>
+            )}
+          </>
         ) : (
           <>
             Leave EMI blank to use the standard reducing-balance calculation.
@@ -1119,6 +1250,42 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
         </div>
       )}
 
+      {epPreview && (
+        <div className="rounded-lg border border-primary/30 bg-primary/5 p-3 text-xs space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-muted-foreground">First instalment</span>
+            <span className="font-semibold text-base text-foreground tabular-nums">
+              {formatINR(epPreview.first)}
+            </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-muted-foreground">Last instalment</span>
+            <span className="tabular-nums">{formatINR(epPreview.last)}</span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-muted-foreground">Total interest</span>
+            <span className="tabular-nums">{formatINR(epPreview.totalInterest)}</span>
+          </div>
+          <div className="flex items-center justify-between border-t border-primary/20 pt-1.5 mt-1.5">
+            <span className="text-muted-foreground">Total payable</span>
+            <span className="font-medium tabular-nums">
+              {formatINR(epPreview.totalPayable)}
+            </span>
+          </div>
+          <p className="text-[10px] text-muted-foreground pt-1">
+            {formatINR(epPreview.slice)} of principal every instalment plus
+            interest at {Number(interestRate) || 0}% p.a. for the actual days on{" "}
+            {formatINR(epBalance)}: {epPreview.cycles} instalments, the last on{" "}
+            {formatDate(epPreview.lastOn)}.
+            {tenure && Number(tenure) !== epPreview.cycles
+              ? ` That is ${Math.abs(Number(tenure) - epPreview.cycles)} ${
+                  epPreview.cycles < Number(tenure) ? "fewer" : "more"
+                } than the ${Number(tenure)} ${tenureUnit} entered.`
+              : ""}
+          </p>
+        </div>
+      )}
+
       {preview && (
         <div className="rounded-lg border border-primary/30 bg-primary/5 p-3 text-xs space-y-1.5">
           <div className="flex items-center justify-between">
@@ -1127,34 +1294,64 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
             </span>
             <span className="font-semibold text-base text-foreground tabular-nums">
               {formatINR(preview.emi)}
-              {emiAmount && Number(emiAmount) !== preview.emi && (
+              {preview.typed && (
                 <span className="ml-1 text-[10px] font-normal text-muted-foreground">
-                  · using your override
+                  · as you entered
                 </span>
               )}
             </span>
           </div>
-          <div className="flex items-center justify-between">
-            <span className="text-muted-foreground">Total interest</span>
-            <span className="tabular-nums">{formatINR(preview.totalInterest)}</span>
-          </div>
-          {preview.totalGst > 0 && (
-            <div className="flex items-center justify-between">
-              <span className="text-muted-foreground">Total GST on interest</span>
-              <span className="tabular-nums">{formatINR(preview.totalGst)}</span>
-            </div>
+          {preview.cycles > 0 && (
+            <>
+              <div className="flex items-center justify-between">
+                <span className="text-muted-foreground">Total interest</span>
+                <span className="tabular-nums">{formatINR(preview.totalInterest)}</span>
+              </div>
+              {preview.totalGst > 0 && (
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">Total GST on interest</span>
+                  <span className="tabular-nums">{formatINR(preview.totalGst)}</span>
+                </div>
+              )}
+              <div className="flex items-center justify-between border-t border-primary/20 pt-1.5 mt-1.5">
+                <span className="text-muted-foreground">Total payable</span>
+                <span className="font-medium tabular-nums">
+                  {formatINR(preview.totalPayable)}
+                </span>
+              </div>
+            </>
           )}
-          <div className="flex items-center justify-between border-t border-primary/20 pt-1.5 mt-1.5">
-            <span className="text-muted-foreground">Total payable</span>
-            <span className="font-medium tabular-nums">
-              {formatINR(preview.totalPayable)}
-            </span>
-          </div>
           <p className="text-[10px] text-muted-foreground pt-1">
-            Standard reducing-balance EMI (
-            {Number(interestRate)}% p.a. ·{" "}
-            {Number(tenure)} {tenureUnit}
-            {preview.totalGst > 0 ? ` · ${gstOnInterest}% GST on interest` : ""}).
+            {!preview.typed ? (
+              <>
+                Standard reducing-balance EMI ({Number(interestRate)}% p.a. ·{" "}
+                {Number(tenure)} {tenureUnit}
+                {preview.totalGst > 0 ? ` · ${gstOnInterest}% GST on interest` : ""}).
+              </>
+            ) : preview.cycles === 0 ? (
+              <>
+                {formatINR(preview.emi)} does not cover the interest of one{" "}
+                {tenureUnit.replace(/s$/, "")} at {Number(interestRate)}% p.a., so
+                the balance would never come down. The standard EMI for{" "}
+                {Number(tenure)} {tenureUnit} is {formatINR(preview.standardEmi)}.
+              </>
+            ) : Math.abs(preview.cycles - Number(tenure)) <= 1 ? (
+              <>
+                Your EMI over {Number(tenure)} {tenureUnit} at{" "}
+                {Number(interestRate)}% p.a. The standard reducing-balance EMI is{" "}
+                {formatINR(preview.standardEmi)}.
+              </>
+            ) : (
+              <>
+                At {formatINR(preview.emi)} and {Number(interestRate)}% p.a. the
+                loan clears in {preview.cycles} instalments
+                {payoffOn ? `, the last on ${formatDate(payoffOn)}` : ""}:{" "}
+                {Math.abs(Number(tenure) - preview.cycles)}{" "}
+                {preview.cycles < Number(tenure) ? "fewer" : "more"} than the{" "}
+                {Number(tenure)} {tenureUnit} entered. The standard EMI for{" "}
+                {Number(tenure)} {tenureUnit} is {formatINR(preview.standardEmi)}.
+              </>
+            )}
           </p>
         </div>
       )}
@@ -1436,7 +1633,9 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
                   ? "Loan will be marked as paid and closed automatically."
                   : isLent
                     ? "Enter the principal still to come back to you."
-                    : "Enter the remaining balance after EMIs already paid."}
+                    : equalPrincipal
+                      ? "Enter the balance the bank's schedule starts from. It can be more than the principal when the interest of the months before the first EMI was added to the loan."
+                      : "Enter the remaining balance after EMIs already paid."}
               </p>
             </label>
           )}

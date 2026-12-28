@@ -30,7 +30,7 @@ import {
   cyclesPerYear,
   type LoanFrequency,
 } from "@/lib/loan-math";
-import { isEmiPrepayment } from "@/lib/loan-accrual";
+import { isEmiPrepayment, isInstalmentAmount } from "@/lib/loan-accrual";
 import { TIMING } from "@/lib/timing";
 import { fetcher } from "@/lib/swr-fetcher";
 
@@ -57,6 +57,9 @@ export function LoanPayDialog({
   const today = new Date().toISOString().slice(0, 10);
   const [amount, setAmount] = useState("");
   const [overrideSplit, setOverrideSplit] = useState(false);
+  // A payment on top of the schedule: it brings the balance down but the
+  // instalment that is due stays due.
+  const [extraPayment, setExtraPayment] = useState(false);
   const [principalPortion, setPrincipalPortion] = useState("");
   const [interestPortion, setInterestPortion] = useState("");
   const [gstPortion, setGstPortion] = useState("");
@@ -95,6 +98,7 @@ export function LoanPayDialog({
     /* eslint-disable react-hooks/set-state-in-effect -- form hydration on dialog open */
     setAmount(suggested > 0 ? String(suggested) : "");
     setOverrideSplit(false);
+    setExtraPayment(false);
     setPrincipalPortion("");
     setInterestPortion("");
     setGstPortion("");
@@ -122,6 +126,15 @@ export function LoanPayDialog({
     gst: number;
     payoff?: number;
     remainingCycles: number | null;
+    nextDueDate?: string | null;
+    // Equal-principal loans: the principal every instalment repays, the
+    // instalment on file, and whether the date falls where a payment counts
+    // as that instalment.
+    equalPrincipal?: {
+      slice: number;
+      instalment: number | null;
+      inWindow: boolean;
+    } | null;
   }>(
     loan ? `/api/loans/${loan.id}/accrual?asOf=${paidAt}` : null,
     fetcher,
@@ -130,8 +143,28 @@ export function LoanPayDialog({
   // Falls back to the formula split while the accrual is in flight, and for
   // card EMIs, where the issuer's per-cycle interest is fixed and the server
   // returns that same formula split anyway.
+  //
+  // An equal-principal loan splits the instalment that is due the other way
+  // round — its fixed slice is principal and the rest is interest; an extra
+  // payment goes wholly to principal; and any other amount settles the
+  // interest accrued so far first. Same rules as /pay.
+  const ep = accrual?.equalPrincipal ?? null;
+  const epExtra = !!ep && extraPayment && amt > 0 && amt < (loan?.outstanding ?? 0);
+  const epScheduled =
+    !!ep &&
+    !extraPayment &&
+    ep.inWindow &&
+    ep.slice > 0 &&
+    amt >= ep.slice &&
+    isInstalmentAmount(amt, ep.instalment);
   const suggestion =
-    accrual && loan
+    epExtra
+      ? { interest: 0, gst: 0, principal: amt }
+      : ep && epScheduled
+      ? { interest: Math.round((amt - ep.slice) * 100) / 100, gst: 0, principal: ep.slice }
+      : ep && accrual
+        ? { interest: Math.min(amt, accrual.interest), gst: 0, principal: 0 }
+        : accrual && loan
       ? { interest: accrual.interest, gst: accrual.gst, principal: 0 }
       : loan && amt > 0
         ? splitPayment(
@@ -207,6 +240,7 @@ export function LoanPayDialog({
             overrideSplit && interestPortion ? Number(interestPortion) : null,
           gstPortion:
             overrideSplit && gstPortion ? Number(gstPortion) : null,
+          extraPayment: extraPayment || undefined,
           notes: notes.trim() || undefined,
         }),
       });
@@ -219,6 +253,14 @@ export function LoanPayDialog({
         if (body.outstanding === 0) {
           toast.success("Loan closed", {
             description: `You have ${TIMING.loanEmiGraceDays} days to edit or delete this final EMI from the transactions list if needed.`,
+          });
+        } else if (body.nextInstalment != null) {
+          // Equal principal: the instalment is different every cycle, so say
+          // what the next one comes to.
+          toast.success(extraPayment ? "Extra payment recorded" : "Instalment paid", {
+            description: `Next instalment ${formatINR(body.nextInstalment)}${
+              body.nextDueDate ? ` on ${formatDate(body.nextDueDate)}` : ""
+            }.`,
           });
         } else if (body.emiAmount != null && body.emiAmount !== loan.emiAmount) {
           // The instalment moved. Say so — otherwise the next dialog opens
@@ -272,13 +314,34 @@ export function LoanPayDialog({
                 />
               </label>
             </div>
+            <label className="flex items-start gap-2 text-xs">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={extraPayment}
+                onChange={(e) => setExtraPayment(e.target.checked)}
+              />
+              <span>
+                <span className="font-medium">Extra payment</span>{" "}
+                <span className="text-muted-foreground">
+                  — on top of the schedule. It brings the balance down, and{" "}
+                  {accrual?.nextDueDate
+                    ? `the instalment due on ${formatDate(accrual.nextDueDate)} stays due.`
+                    : "the instalment that is due stays due."}
+                </span>
+              </span>
+            </label>
             {amt > 0 && (
               <div className="rounded-lg border border-primary/30 bg-primary/5 p-3 text-xs space-y-1.5">
                 <div className="flex items-center justify-between font-medium text-foreground">
                   <span>
-                    {accrual?.timeAware
-                      ? "Auto-split (interest first)"
-                      : "Auto-split (reducing balance)"}
+                    {epExtra
+                      ? "Auto-split (extra payment)"
+                      : epScheduled
+                      ? "Auto-split (scheduled instalment)"
+                      : accrual?.timeAware
+                        ? "Auto-split (interest first)"
+                        : "Auto-split (reducing balance)"}
                   </span>
                   <button
                     type="button"
@@ -291,9 +354,15 @@ export function LoanPayDialog({
                 <div className="flex items-center justify-between">
                   <span className="text-muted-foreground">
                     Interest
-                    {accrual?.timeAware && accrual.days != null
-                      ? ` · ${accrual.days} ${accrual.days === 1 ? "day" : "days"}`
-                      : ""}
+                    {epExtra
+                      ? ""
+                      : epScheduled
+                      ? accrual?.cycleDays
+                        ? ` · ${accrual.cycleDays} days`
+                        : ""
+                      : accrual?.timeAware && accrual.days != null
+                        ? ` · ${accrual.days} ${accrual.days === 1 ? "day" : "days"}`
+                        : ""}
                   </span>
                   <span className="tabular-nums">
                     {formatINR(suggestion.interest)}
@@ -336,7 +405,11 @@ export function LoanPayDialog({
                   </p>
                 )}
                 <p className="text-[10px] text-muted-foreground pt-1">
-                  {accrual?.timeAware && accrual.anchor && accrual.days != null
+                  {epExtra
+                    ? "An extra payment goes wholly to principal. The interest for the days before it is charged with the next instalment, which is worked out again on the lower balance."
+                    : epScheduled && ep
+                    ? `Every instalment on this loan repays ${formatINR(ep.slice)} of principal. The rest of what you pay is the interest for the cycle.`
+                    : accrual?.timeAware && accrual.anchor && accrual.days != null
                     ? `Interest accrued from ${formatDate(accrual.anchor)} to ${formatDate(paidAt)} at ${loan.interestRate ?? 0}% p.a.${
                         suggestion.gst > 0 ? ` + GST ${loan.gstOnInterest}%` : ""
                       }. Remaining is principal.`

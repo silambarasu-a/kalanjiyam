@@ -4,13 +4,22 @@ import { auth } from "@/lib/auth";
 import { assertWorkspaceAccount, requireWorkspace, WorkspaceAccessError } from "@/lib/workspace";
 import { canAccessRecord } from "@/lib/permissions";
 import { loanPaymentSchema } from "@/lib/validators-domain";
-import { splitPayment, advanceByCycle, type LoanFrequency } from "@/lib/loan-math";
+import {
+  splitPayment,
+  advanceByCycle,
+  type LoanFrequency,
+} from "@/lib/loan-math";
 import {
   accrualAnchor,
   applyPaymentBankStyle,
+  equalPrincipalAccrued,
+  equalPrincipalDue,
   isEmiPrepayment,
   recalculatedEmi,
   retiresScheduledInstalment,
+  splitEqualPrincipalPayment,
+  type BankStyleSplit,
+  type EqualPrincipalEntry,
 } from "@/lib/loan-accrual";
 import { nextStatementDueDate } from "@/lib/statement-period";
 import {
@@ -52,7 +61,12 @@ export async function POST(
         // settled up to. Only repayments move that mark.
         ledgerEntries: {
           where: { kind: LoanLedgerKind.REPAYMENT },
-          select: { paidAt: true, periodTo: true, interestAmount: true },
+          select: {
+            paidAt: true,
+            periodTo: true,
+            interestAmount: true,
+            principalAmount: true,
+          },
         },
       },
     });
@@ -164,17 +178,72 @@ export async function POST(
           })),
         });
 
-    const accrued = anchor
-      ? applyPaymentBankStyle({
+    // An equal-principal loan has no EMI to split against: the instalment
+    // that is due repays its fixed slice of principal and the rest is
+    // interest; an extra payment goes wholly to principal; any other payment
+    // settles the interest accrued on actual days first (see
+    // `splitEqualPrincipalPayment`).
+    const isEqualPrincipal = loan.repaymentMode === "EQUAL_PRINCIPAL";
+    const principalSlice = isEqualPrincipal ? Number(loan.principalInstalment ?? 0) : 0;
+    // An extra payment (a part-prepayment the user marked as such) is on top
+    // of the schedule: it is never the scheduled instalment and leaves the
+    // due date alone, on any instalment loan.
+    const isExtraPayment = data.extraPayment === true;
+    const epEntries: EqualPrincipalEntry[] = loan.ledgerEntries.map((e) => ({
+      paidAt: e.paidAt,
+      periodTo: e.periodTo,
+      interestAmount: Number(e.interestAmount),
+      principalAmount: Number(e.principalAmount),
+    }));
+    const epAccrued =
+      isEqualPrincipal && anchor
+        ? equalPrincipalAccrued({
+            outstanding: outstandingNow,
+            annualRate,
+            startedAt: loan.startedAt,
+            nextDueDate: loan.nextDueDate,
+            frequency,
+            entries: epEntries,
+            to: paidAtDate,
+          })
+        : null;
+    const epSplit = epAccrued
+      ? splitEqualPrincipalPayment({
           amount: data.amount,
           outstanding: outstandingNow,
-          annualRate,
+          principalInstalment: principalSlice,
+          instalment: loan.emiAmount ? Number(loan.emiAmount) : null,
+          nextDueDate: loan.nextDueDate,
           frequency,
-          gstOnInterestPct: gstPct,
-          from: anchor,
-          to: paidAtDate,
+          paidAt: paidAtDate,
+          extra: isExtraPayment,
+          accrued: epAccrued.interest,
+          days: epAccrued.days,
         })
       : null;
+
+    const accrued: BankStyleSplit | null = epSplit
+      ? {
+          days: epSplit.days,
+          cycleDays: epSplit.days,
+          fraction: 1,
+          interest: epSplit.interest,
+          gst: 0,
+          principal: epSplit.principal,
+          shortfall: epSplit.shortfall,
+          excess: epSplit.excess,
+        }
+      : anchor
+        ? applyPaymentBankStyle({
+            amount: data.amount,
+            outstanding: outstandingNow,
+            annualRate,
+            frequency,
+            gstOnInterestPct: gstPct,
+            from: anchor,
+            to: paidAtDate,
+          })
+        : null;
 
     const suggested = accrued
       ? { interest: accrued.interest, gst: accrued.gst, principal: accrued.principal }
@@ -277,6 +346,8 @@ export async function POST(
       //
       // CARD_EMI has no accrual (fixed statement instalment), so it keeps the
       // original principal-based test.
+      // An extra payment is on top of the schedule by definition.
+      if (isExtraPayment) return loan.nextDueDate;
       const fullEmiPaid = accrued
         ? retiresScheduledInstalment({
             amount: data.amount,
@@ -310,8 +381,12 @@ export async function POST(
     //
     // Skipped for CARD_EMI — the issuer's instalment is contractual, and
     // rewriting it would misreport the statement.
+    //
+    // Never for an equal-principal loan: it has no EMI to re-amortize. Its
+    // `emiAmount` is the instalment coming up, set just below.
     const newEmi =
       !isCardEmi &&
+      !isEqualPrincipal &&
       newOutstanding > 0 &&
       isEmiPrepayment({
         amount: data.amount,
@@ -325,6 +400,38 @@ export async function POST(
             maturityAt: loan.maturityAt,
             asOf: paidAtDate,
           })
+        : null;
+
+    // The period the payment's interest covers. A scheduled equal-principal
+    // instalment settles interest up to its due date whichever day the debit
+    // landed on, so the next cycle is charged from there.
+    const settledTo =
+      epSplit?.scheduled && usingAutoSplit && loan.nextDueDate
+        ? loan.nextDueDate
+        : paidAtDate;
+    // Equal principal: the instalment now due — one slice of what is left
+    // plus the interest unsettled by its due date. Rewritten after every
+    // payment, since each one moves the balance; this payment is part of the
+    // history it is worked from.
+    const nextInstalment =
+      isEqualPrincipal && principalSlice > 0 && newOutstanding > 0 && nextDue
+        ? equalPrincipalDue({
+            outstanding: newOutstanding,
+            annualRate,
+            principalInstalment: principalSlice,
+            startedAt: loan.startedAt,
+            nextDueDate: nextDue,
+            frequency,
+            entries: [
+              ...epEntries,
+              {
+                paidAt: paidAtDate,
+                periodTo: anchor ? settledTo : null,
+                interestAmount: interestPortion,
+                principalAmount: principalDrop,
+              },
+            ],
+          }).total
         : null;
 
     const description = `Loan payment · ${loan.lenderContact?.name ?? loan.lender}${data.notes ? ` · ${data.notes}` : ""}`;
@@ -390,7 +497,7 @@ export async function POST(
           // The period this payment's interest covers. Without it the next
           // payment has no anchor and would re-accrue from the loan's start.
           periodFrom: anchor,
-          periodTo: anchor ? paidAtDate : null,
+          periodTo: anchor ? settledTo : null,
           transactionId: txn.id,
           notes: data.notes ?? null,
           createdByUserId: ctx.userId,
@@ -401,7 +508,11 @@ export async function POST(
         data: {
           outstanding: newOutstanding,
           nextDueDate: nextDue,
-          ...(newEmi != null ? { emiAmount: newEmi } : {}),
+          ...(nextInstalment != null
+            ? { emiAmount: nextInstalment }
+            : newEmi != null
+              ? { emiAmount: newEmi }
+              : {}),
           active: newOutstanding > 0 ? loan.active : false,
           foreclosedAt:
             newOutstanding === 0 && loan.active ? new Date() : loan.foreclosedAt,
@@ -427,6 +538,9 @@ export async function POST(
           }
         : null,
       emiAmount: newEmi,
+      // Equal-principal loans: what the next instalment comes to.
+      nextInstalment,
+      nextDueDate: nextDue ? nextDue.toISOString() : null,
     });
   } catch (e) {
     return err(e);

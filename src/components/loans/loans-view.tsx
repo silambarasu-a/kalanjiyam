@@ -19,7 +19,10 @@ import { LoanSettleDialog } from "@/components/loans/loan-settle-dialog";
 import { ConfirmPopover } from "@/components/ui/confirm-popover";
 import { formatINR, formatDate } from "@/lib/utils";
 import {
+  advanceByCycle,
   amortizationScheduleFixedEmi,
+  cyclesBetween,
+  earlyPayoffSchedule,
   monthsPerCycle,
   type LoanFrequency,
 } from "@/lib/loan-math";
@@ -45,7 +48,7 @@ type Loan = {
   kind: string;
   source: "BANK" | "HAND_FORMAL" | "CARD_EMI";
   direction: "BORROWED" | "LENT";
-  repaymentMode: "EMI" | "AD_HOC";
+  repaymentMode: "EMI" | "AD_HOC" | "EQUAL_PRINCIPAL";
   lender: string;
   counterparty: string;
   loanAccountNumber: string | null;
@@ -53,9 +56,13 @@ type Loan = {
   principal: number;
   outstanding: number;
   interestSettled: number;
+  principalSettled: number;
   interestRate: number | null;
   gstOnInterest: number | null;
   emiAmount: number | null;
+  /** Equal-principal loans: the principal every instalment repays. */
+  principalInstalment: number | null;
+  firstDueDate: string | null;
   tenure: number | null;
   frequency: LoanFrequency | null;
   interestCadence: LoanInterestCadence | null;
@@ -87,13 +94,31 @@ function computeEmiProgress(
     | "frequency"
     | "repaymentMode"
     | "maturityAt"
+    | "principalInstalment"
+    | "startedAt"
+    | "firstDueDate"
+    | "nextDueDate"
   >,
 ): { paid: number; total: number; left: number } | null {
   // An ad-hoc loan has no instalments to count. Rendering "3 of 12 paid" from
   // a fabricated EMI would describe a schedule that doesn't exist.
   if (l.repaymentMode === "AD_HOC") return null;
-  if (!l.tenure || !l.emiAmount || l.emiAmount <= 0) return null;
   const freq = l.frequency ?? "MONTHLY";
+  // Equal principal: one slice of principal per instalment, so what is left is
+  // the balance in slices; what is paid is how far the due date has moved on
+  // from the first one. Same counts as the detail page.
+  if (l.repaymentMode === "EQUAL_PRINCIPAL") {
+    if (!l.principalInstalment || l.principalInstalment <= 0) return null;
+    const left = l.outstanding > 0 ? Math.ceil(l.outstanding / l.principalInstalment) : 0;
+    const first = l.firstDueDate
+      ? new Date(l.firstDueDate)
+      : advanceByCycle(new Date(l.startedAt), freq, 1);
+    const paid = l.nextDueDate
+      ? Math.max(0, cyclesBetween(first, new Date(l.nextDueDate), freq))
+      : Math.max(0, (l.tenure ?? left) - left);
+    return { paid, total: paid + left, left };
+  }
+  if (!l.tenure || !l.emiAmount || l.emiAmount <= 0) return null;
   // Counted from the balance at the instalment on file, same as the loan
   // detail page — the two must agree. The EMI is fixed under the pay route's
   // policy (only a prepayment re-amortizes it), so the honest count is "how
@@ -111,7 +136,17 @@ function computeEmiProgress(
           freq,
         ).length || calendarLeft
       : 0;
-  return { paid: Math.max(0, l.tenure - left), total: l.tenure, left };
+  // An EMI above the one the tenure produces clears the loan in fewer
+  // instalments; count against those, as the detail page does.
+  const total =
+    earlyPayoffSchedule(
+      l.principal,
+      l.interestRate ?? 0,
+      l.emiAmount,
+      l.tenure,
+      freq,
+    )?.length ?? l.tenure;
+  return { paid: Math.max(0, total - left), total, left };
 }
 
 const SOURCE_META = {
@@ -288,8 +323,15 @@ export function LoansView({
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         {(data?.loans ?? []).map((l) => {
-          const paid = l.principal - l.outstanding;
-          const pct = l.principal > 0 ? Math.min(100, (paid / l.principal) * 100) : 0;
+          // Measured against the principal — except on an equal-principal
+          // loan whose balance was raised above it (interest added before the
+          // instalments begin), where it is everything being repaid.
+          const repayBase =
+            l.repaymentMode === "EQUAL_PRINCIPAL"
+              ? Math.max(l.principal, l.principalSettled + l.outstanding)
+              : l.principal;
+          const paid = repayBase - l.outstanding;
+          const pct = repayBase > 0 ? Math.min(100, (paid / repayBase) * 100) : 0;
           const emiProgress = computeEmiProgress(l);
           return (
             <div
@@ -418,7 +460,7 @@ export function LoansView({
                   <span className="text-[10px] text-muted-foreground">
                     {formatINR(paid)}{" "}
                     {l.direction === "LENT" ? "recovered" : "paid"} of{" "}
-                    {formatINR(l.principal)}
+                    {formatINR(repayBase)}
                   </span>
                 </div>
                 <MoneyValue
@@ -448,16 +490,23 @@ export function LoansView({
               ) : (
                 l.emiAmount != null && (
                   <div className="relative pointer-events-none text-xs text-muted-foreground">
-                    {FREQUENCY_LABEL[l.frequency ?? "MONTHLY"].emi[0].toUpperCase() +
-                      FREQUENCY_LABEL[l.frequency ?? "MONTHLY"].emi.slice(1)}{" "}
-                    EMI {formatINR(l.emiAmount)}
+                    {l.repaymentMode === "EQUAL_PRINCIPAL" ? (
+                      <>Next instalment {formatINR(l.emiAmount)}</>
+                    ) : (
+                      <>
+                        {FREQUENCY_LABEL[l.frequency ?? "MONTHLY"].emi[0].toUpperCase() +
+                          FREQUENCY_LABEL[l.frequency ?? "MONTHLY"].emi.slice(1)}{" "}
+                        EMI {formatINR(l.emiAmount)}
+                      </>
+                    )}
                     {l.interestRate ? ` · ${l.interestRate}% p.a.` : ""}
                   </div>
                 )
               )}
               {emiProgress && (
                 <div className="relative pointer-events-none text-[11px] text-muted-foreground tabular-nums">
-                  {emiProgress.paid} of {emiProgress.total} EMIs paid
+                  {emiProgress.paid} of {emiProgress.total}{" "}
+                  {l.repaymentMode === "EQUAL_PRINCIPAL" ? "instalments" : "EMIs"} paid
                   {l.active && emiProgress.left > 0
                     ? ` · ${emiProgress.left} left`
                     : ""}
