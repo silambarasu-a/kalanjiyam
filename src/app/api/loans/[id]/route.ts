@@ -15,6 +15,7 @@ import {
   calculateEMI,
   countPaidEmis,
   monthsPerCycle,
+  scheduleFromFirstDue,
   type LoanFrequency,
 } from "@/lib/loan-math";
 import { nextInterestDueDate } from "@/lib/hand-loan-interest";
@@ -114,6 +115,7 @@ export async function GET(
         startedAt: loan.startedAt.toISOString(),
         maturityAt: loan.maturityAt?.toISOString() ?? null,
         nextDueDate: loan.nextDueDate?.toISOString() ?? null,
+        firstDueDate: loan.firstDueDate?.toISOString() ?? null,
         foreclosedAt: loan.foreclosedAt?.toISOString() ?? null,
         notes: loan.notes,
         active: loan.active,
@@ -422,17 +424,56 @@ export async function PATCH(
       ? (latestSettlement.periodTo ?? latestSettlement.paidAt)
       : null;
 
+    // First EMI date (see the create path): kept as stored unless the client
+    // sends one, so an unrelated edit — a rate change, a note — can't pull the
+    // first due back to startedAt + 1 cycle. Dropped when the loan stops being
+    // one that takes it.
+    const takesFirstDue =
+      !isAdHoc && loan.source !== "CARD_EMI" && effectiveKind !== "CREDIT_CARD_LOAN";
+    const newFirstDue = !takesFirstDue
+      ? null
+      : data.firstDueDate !== undefined
+        ? data.firstDueDate
+          ? new Date(data.firstDueDate)
+          : null
+        : loan.firstDueDate;
+    if (newFirstDue && !(newFirstDue.getTime() > newStartedAt.getTime())) {
+      return NextResponse.json(
+        { error: "The first EMI date has to be after the start date" },
+        { status: 400 },
+      );
+    }
+    // Cycles already paid off, read off how far the outstanding sits below
+    // the principal — the same heuristic as on create.
+    const paidCycles =
+      newEmiNum && newTenure && newRateNum > 0 && newOutstandingNum < newPrincipalNum
+        ? countPaidEmis(
+            newPrincipalNum,
+            newRateNum,
+            newEmiNum,
+            newTenure,
+            newFrequency,
+            newOutstandingNum,
+          )
+        : 0;
+    const fromFirstDue = newFirstDue
+      ? scheduleFromFirstDue(newFirstDue, newFrequency, newTenure ?? null, paidCycles)
+      : null;
+
     // Maturity: explicit string → use it; explicit null → clear; omitted →
-    // derive from startedAt + total months (or clear if no tenure).
+    // the last instalment when there is a first EMI date, else derive from
+    // startedAt + total months (or clear if no tenure).
     const computedMaturity =
       data.maturityAt === undefined
-        ? totalMonths
-          ? (() => {
-              const m = new Date(newStartedAt);
-              m.setMonth(m.getMonth() + totalMonths);
-              return m;
-            })()
-          : null
+        ? fromFirstDue?.maturityAt
+          ? fromFirstDue.maturityAt
+          : totalMonths
+            ? (() => {
+                const m = new Date(newStartedAt);
+                m.setMonth(m.getMonth() + totalMonths);
+                return m;
+              })()
+            : null
         : data.maturityAt
           ? new Date(data.maturityAt)
           : null;
@@ -480,27 +521,11 @@ export async function PATCH(
                 statementDate: effectiveStatementDate,
                 gracePeriod: effectiveGracePeriod,
               })
-            : newEmiNum && newTenure
-              ? (() => {
-                  const start = new Date(newStartedAt);
-                  let advance = 1;
-                  if (
-                    newRateNum > 0 &&
-                    newOutstandingNum < newPrincipalNum
-                  ) {
-                    const paid = countPaidEmis(
-                      newPrincipalNum,
-                      newRateNum,
-                      newEmiNum,
-                      newTenure,
-                      newFrequency,
-                      newOutstandingNum,
-                    );
-                    advance = paid + 1;
-                  }
-                  return advanceByCycle(start, newFrequency, advance);
-                })()
-              : null
+            : fromFirstDue
+              ? fromFirstDue.nextDueDate
+              : newEmiNum && newTenure
+                ? advanceByCycle(new Date(newStartedAt), newFrequency, paidCycles + 1)
+                : null
           : data.nextDueDate
             ? new Date(data.nextDueDate)
             : null;
@@ -586,6 +611,7 @@ export async function PATCH(
           startedAt: newStartedAt,
           maturityAt: computedMaturity,
           nextDueDate: computedNextDueDate,
+          firstDueDate: newFirstDue,
           notes: data.notes !== undefined ? data.notes : loan.notes,
           active: data.active ?? loan.active,
           // Reopening (active flips false → true) clears the closure

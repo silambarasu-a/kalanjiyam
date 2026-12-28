@@ -475,6 +475,7 @@ export default async function LoanDetailPage({
                 loanGracePeriod: loan.loanGracePeriod,
                 isExisting: loan.isExisting,
                 startedAt: loan.startedAt.toISOString(),
+                firstDueDate: loan.firstDueDate?.toISOString() ?? null,
                 notes: loan.notes,
                 goldItems: loan.goldItems.map((g) => ({
                   name: g.name,
@@ -826,6 +827,9 @@ export default async function LoanDetailPage({
             />
           )}
           <Row label="Started on" value={formatDate(loan.startedAt)} />
+          {loan.firstDueDate && (
+            <Row label="First EMI on" value={formatDate(loan.firstDueDate)} />
+          )}
           {loan.maturityAt && (
             <Row label="Matures on" value={formatDate(loan.maturityAt)} />
           )}

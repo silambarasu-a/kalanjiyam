@@ -8,7 +8,13 @@ import {
   visibilityFilter,
 } from "@/lib/permissions";
 import { loanCreateSchema } from "@/lib/validators-domain";
-import { calculateEMI, countPaidEmis, monthsPerCycle, advanceByCycle } from "@/lib/loan-math";
+import {
+  calculateEMI,
+  countPaidEmis,
+  monthsPerCycle,
+  advanceByCycle,
+  scheduleFromFirstDue,
+} from "@/lib/loan-math";
 import { nextInterestDueDate } from "@/lib/hand-loan-interest";
 import { counterpartyName } from "@/lib/loan-direction";
 import { nextStatementDueDate } from "@/lib/statement-period";
@@ -179,6 +185,7 @@ export async function GET(request: Request) {
         startedAt: l.startedAt.toISOString(),
         maturityAt: l.maturityAt?.toISOString() ?? null,
         nextDueDate: l.nextDueDate?.toISOString() ?? null,
+        firstDueDate: l.firstDueDate?.toISOString() ?? null,
         foreclosedAt: l.foreclosedAt?.toISOString() ?? null,
         notes: l.notes,
         active: l.active,
@@ -359,18 +366,60 @@ export async function POST(request: Request) {
           ? calculateEMI(data.principal, data.interestRate, tenureCycles, frequency) || null
           : null));
 
+    // First EMI date — for a loan whose instalments begin later than one
+    // cycle after the start (a moratorium). Only a loan repaid in instalments
+    // on its own calendar takes one: a card-statement loan gets its dates from
+    // the statement cycle, and an ad-hoc loan has no instalments at all.
+    const takesFirstDue =
+      !isAdHoc && data.source !== "CARD_EMI" && data.kind !== "CREDIT_CARD_LOAN";
+    const firstDue =
+      takesFirstDue && data.firstDueDate ? new Date(data.firstDueDate) : null;
+    if (
+      firstDue &&
+      !(firstDue.getTime() > new Date(data.startedAt).getTime())
+    ) {
+      return NextResponse.json(
+        { error: "The first EMI date has to be after the start date" },
+        { status: 400 },
+      );
+    }
+
+    // Cycles an `isExisting` loan has already paid off, read off how far the
+    // entered outstanding sits below the principal.
+    const paidCycles =
+      computedEmi &&
+      tenureCycles &&
+      data.isExisting &&
+      data.interestRate != null &&
+      data.outstanding != null &&
+      data.outstanding < data.principal
+        ? countPaidEmis(
+            data.principal,
+            data.interestRate,
+            computedEmi,
+            tenureCycles,
+            frequency,
+            data.outstanding,
+          )
+        : 0;
+    const fromFirstDue = firstDue
+      ? scheduleFromFirstDue(firstDue, frequency, tenureCycles, paidCycles)
+      : null;
+
     // Maturity falls out of startedAt + total months when the client
-    // hasn't overridden it.
+    // hasn't overridden it — or, with a first EMI date, is the last instalment.
     const computedMaturity =
       data.maturityAt
         ? new Date(data.maturityAt)
-        : totalMonths
-          ? (() => {
-              const m = new Date(data.startedAt);
-              m.setMonth(m.getMonth() + totalMonths);
-              return m;
-            })()
-          : null;
+        : fromFirstDue?.maturityAt
+          ? fromFirstDue.maturityAt
+          : totalMonths
+            ? (() => {
+                const m = new Date(data.startedAt);
+                m.setMonth(m.getMonth() + totalMonths);
+                return m;
+              })()
+            : null;
 
     // First due date.
     //
@@ -413,29 +462,11 @@ export async function POST(request: Request) {
               effectiveStatementDate,
               effectiveGracePeriod,
             )
-          : computedEmi && tenureCycles
-            ? (() => {
-                const start = new Date(data.startedAt);
-                let advance = 1;
-                if (
-                  data.isExisting &&
-                  data.interestRate != null &&
-                  data.outstanding != null &&
-                  data.outstanding < data.principal
-                ) {
-                  const paid = countPaidEmis(
-                    data.principal,
-                    data.interestRate,
-                    computedEmi,
-                    tenureCycles,
-                    frequency,
-                    data.outstanding
-                  );
-                  advance = paid + 1;
-                }
-                return advanceByCycle(start, frequency, advance);
-              })()
-            : null;
+          : fromFirstDue
+            ? fromFirstDue.nextDueDate
+            : computedEmi && tenureCycles
+              ? advanceByCycle(new Date(data.startedAt), frequency, paidCycles + 1)
+              : null;
 
     // If the client supplied a per-line breakdown, sum it; otherwise fall
     // back to the explicit `charges` total. This is the amount that banks
@@ -531,6 +562,7 @@ export async function POST(request: Request) {
           startedAt: new Date(data.startedAt),
           maturityAt: computedMaturity,
           nextDueDate: isAlreadyPaid ? null : computedNextDueDate,
+          firstDueDate: firstDue,
           active: !isAlreadyPaid,
           foreclosedAt: isAlreadyPaid ? new Date() : null,
           notes: data.notes,

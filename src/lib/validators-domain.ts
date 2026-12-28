@@ -1005,6 +1005,10 @@ const loanFieldsSchema = z.object({
   startedAt: z.string(),
   maturityAt: z.string().optional().nullable(),
   nextDueDate: z.string().optional().nullable(),
+  // First instalment date of a loan whose EMIs begin later than one cycle
+  // after the start (a moratorium). The routes check it against the start
+  // date and drop it on ad-hoc and card-statement loans.
+  firstDueDate: z.string().optional().nullable(),
   notes: z.string().trim().max(500).optional().nullable(),
   goldItems: z.array(goldLoanItemSchema).optional(),
 });

@@ -15,7 +15,13 @@ import { DescriptionField } from "@/components/ui/description-field";
 import { FundingSourcePicker } from "@/components/shared/funding-source-picker";
 import { fundingSourceIds, fundingSourceValue } from "@/lib/funding-sources";
 import { mutateBalances } from "@/lib/mutate-balances";
-import { loanTotals, monthsPerCycle, type LoanFrequency } from "@/lib/loan-math";
+import {
+  advanceByCycle,
+  cyclesBetween,
+  loanTotals,
+  monthsPerCycle,
+  type LoanFrequency,
+} from "@/lib/loan-math";
 import {
   cadenceMonths,
   INTEREST_CADENCE_OPTIONS,
@@ -131,6 +137,8 @@ export type EditingLoan = {
   loanGracePeriod: number | null;
   isExisting: boolean;
   startedAt: string;
+  /** First instalment date, when the EMIs begin later than one cycle after the start. */
+  firstDueDate: string | null;
   notes: string | null;
   goldItems: {
     name: string;
@@ -268,6 +276,14 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
   const [startedAt, setStartedAt] = useState(
     editingLoan ? editingLoan.startedAt.slice(0, 10) : today
   );
+  // "" = the first EMI falls one cycle after the start, as on most loans.
+  const [firstDueDate, setFirstDueDate] = useState(
+    editingLoan?.firstDueDate ? editingLoan.firstDueDate.slice(0, 10) : ""
+  );
+  // Bumped after every entry in the "Last EMI on" field so it re-reads the
+  // date the tenure gives: an entry off the EMI grid snaps onto it, and one
+  // the tenure can't follow (before the first EMI) is put back.
+  const [maturityNonce, setMaturityNonce] = useState(0);
   const [notes, setNotes] = useState(editingLoan?.notes ?? "");
   const [chargeRows, setChargeRows] = useState<ChargeRow[]>(
     editingLoan
@@ -328,6 +344,35 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
   const tenureUnit =
     FREQUENCY_OPTIONS.find((f) => f.value === frequency)?.tenureUnit ?? "months";
   const totalLoanMonths = tenure ? Number(tenure) * monthsPerCycle(frequency) : 0;
+
+  // A loan repaid in instalments on its own calendar can name its first EMI
+  // date (a moratorium: disbursed now, EMIs begin months later). A
+  // card-statement loan takes its dates from the statement cycle, and an
+  // ad-hoc loan has no instalments. The server applies the same rule.
+  const takesFirstDue =
+    !adHoc && source !== "CARD_EMI" && kind !== "CREDIT_CARD_LOAN";
+  const firstDue = takesFirstDue ? firstDueDate : "";
+  // The last instalment, as the server will derive it: the tenure counts
+  // instalments, from the first EMI date when there is one.
+  const lastEmiOn = useMemo(() => {
+    const t = Number(tenure);
+    if (!takesFirstDue || !Number.isInteger(t) || t < 1 || !startedAt) return "";
+    const d = firstDue
+      ? advanceByCycle(new Date(firstDue), frequency, t - 1)
+      : advanceByCycle(new Date(startedAt), frequency, t);
+    return Number.isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10);
+  }, [takesFirstDue, tenure, startedAt, firstDue, frequency]);
+
+  // Only the tenure is stored, so a maturity date typed here is read back
+  // into it — a sanction letter usually gives the date, not the count.
+  function onLastEmiChange(iso: string) {
+    const to = new Date(iso);
+    const cycles = firstDue
+      ? cyclesBetween(new Date(firstDue), to, frequency) + 1
+      : cyclesBetween(new Date(startedAt), to, frequency);
+    if (Number.isFinite(cycles) && cycles >= 1) setTenure(String(cycles));
+    setMaturityNonce((n) => n + 1);
+  }
 
   const goldItemsPayload = useMemo(
     () =>
@@ -405,6 +450,10 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
       setError("Pick a credit card or enter a statement day for the loan");
       return;
     }
+    if (firstDue && firstDue <= startedAt) {
+      setError("The first EMI date has to be after the start date");
+      return;
+    }
     setSubmitting(true);
     try {
       // Edit mode always sends outstanding (so the user can correct it
@@ -471,6 +520,7 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
             : null,
         isExisting,
         startedAt,
+        firstDueDate: firstDue || null,
         // Upfront charges are a bank construct — but a bank bullet loan is
         // still a bank loan, and gold loans do carry processing and valuation
         // fees. Only private lending gets them stripped.
@@ -827,6 +877,56 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
           </>
         )}
       </p>
+
+      {takesFirstDue && (
+        <div className="space-y-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="block">
+              <span className="text-xs font-medium">
+                First EMI on{" "}
+                <span className="font-normal text-muted-foreground">(optional)</span>
+              </span>
+              <DateInput
+                value={firstDue}
+                onChange={(e) => setFirstDueDate(e.target.value)}
+              />
+            </label>
+            <label className="block">
+              <span className="text-xs font-medium">Last EMI on</span>
+              <DateInput
+                key={maturityNonce}
+                value={lastEmiOn}
+                onChange={(e) => onLastEmiChange(e.target.value)}
+              />
+            </label>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            {firstDue ? (
+              <>
+                EMIs begin on {formatDate(firstDue)}, not one{" "}
+                {tenureUnit.replace(/s$/, "")} after the start, and the tenure
+                counts instalments from there. Interest for the time before it
+                is not added to the loan here. The last EMI date and the tenure
+                follow each other.{" "}
+                <button
+                  type="button"
+                  onClick={() => setFirstDueDate("")}
+                  className="font-medium text-primary underline-offset-2 hover:underline"
+                >
+                  Clear the date
+                </button>
+              </>
+            ) : (
+              <>
+                Leave the first EMI date empty when it falls one{" "}
+                {tenureUnit.replace(/s$/, "")} after the start. Set it when the
+                EMIs begin later, as on a loan with a moratorium. The last EMI
+                date and the tenure follow each other.
+              </>
+            )}
+          </p>
+        </div>
+      )}
 
       {(source === "CARD_EMI" || kind === "CREDIT_CARD_LOAN") && (
         <div className="space-y-1">

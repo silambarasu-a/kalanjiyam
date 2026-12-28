@@ -276,6 +276,45 @@ export function advanceByCycle(date: Date, frequency: LoanFrequency, cycles = 1)
 }
 
 /**
+ * Due dates of a loan whose first instalment is named outright instead of
+ * falling one cycle after the start — a moratorium: the bank disburses now
+ * and the EMIs begin months later.
+ *
+ *   next due = first due + the cycles already paid
+ *   maturity = the last instalment = first due + (tenure − 1) cycles
+ *
+ * `tenureCycles` stays the number of instalments, so a 114-month repayment
+ * that begins seven months into a ten-year loan is entered as 114, not 120.
+ */
+export function scheduleFromFirstDue(
+  firstDueDate: Date,
+  frequency: LoanFrequency,
+  tenureCycles: number | null,
+  paidCycles = 0,
+): { nextDueDate: Date; maturityAt: Date | null } {
+  return {
+    nextDueDate: advanceByCycle(firstDueDate, frequency, Math.max(0, paidCycles)),
+    maturityAt:
+      tenureCycles && tenureCycles > 0
+        ? advanceByCycle(firstDueDate, frequency, tenureCycles - 1)
+        : null,
+  };
+}
+
+/**
+ * Cycles from `from` to `to`, to the nearest whole cycle — a date a few days
+ * off the grid (a maturity quoted as the 25th on a loan due on the 22nd) still
+ * counts as that cycle. Negative when `to` is earlier.
+ */
+export function cyclesBetween(from: Date, to: Date, frequency: LoanFrequency): number {
+  const months =
+    (to.getFullYear() - from.getFullYear()) * 12 +
+    (to.getMonth() - from.getMonth()) +
+    (to.getDate() - from.getDate()) / 30;
+  return Math.round(months / monthsPerCycle(frequency));
+}
+
+/**
  * Closed-form inverse of `splitPayment`: given the loan's outstanding
  * AFTER a payment was applied and the gross payment amount, return the
  * principal portion that should be added back to outstanding when that

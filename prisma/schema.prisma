@@ -2010,6 +2010,13 @@ model Loan {
   startedAt         DateTime
   maturityAt        DateTime?
   nextDueDate       DateTime?
+  // The date of the first instalment, when it is not simply one cycle after
+  // `startedAt`: a loan with a moratorium is disbursed now and its EMIs begin
+  // months later. The dated schedule hangs off it — `nextDueDate` counts
+  // cycles from here and `maturityAt` is the last instalment — so editing the
+  // loan can't pull the first due back to startedAt + 1 cycle. Null on every
+  // other loan, and never set on ad-hoc or card-statement loans.
+  firstDueDate      DateTime?
   notes             String?
   active            Boolean              @default(true)
   createdAt         DateTime             @default(now())
