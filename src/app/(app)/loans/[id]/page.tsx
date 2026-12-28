@@ -973,6 +973,14 @@ export default async function LoanDetailPage({
           {isEqualPrincipal && principalSlice > 0 && (
             <Row label="Principal per instalment" value={formatINR(principalSlice)} />
           )}
+          {/* The balance was raised above the principal: interest the lender
+              added before the instalments began. */}
+          {isEqualPrincipal && repayBase - principal > 0.5 && (
+            <Row
+              label="Interest added to the loan"
+              value={formatINR(repayBase - principal)}
+            />
+          )}
           <Row label="Started on" value={formatDate(loan.startedAt)} />
           {loan.firstDueDate && (
             <Row label="First EMI on" value={formatDate(loan.firstDueDate)} />

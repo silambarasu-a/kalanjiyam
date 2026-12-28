@@ -335,6 +335,32 @@ export function dailyBalanceInterest(args: {
   return Math.round((rupeeDays * (args.annualRate / 100)) / 365);
 }
 
+/**
+ * Interest a loan runs up before its instalments begin: from the start to one
+ * cycle before the first instalment. A lender adds it to the balance when the
+ * EMIs start later than one cycle after the start (a moratorium), so its
+ * schedule opens on more than the principal. Zero without a first-instalment
+ * date, or when that date is one cycle after the start.
+ *
+ * An estimate — the lender counts from its own disbursement dates, and its
+ * figure is the one to enter when it is known.
+ */
+export function preEmiInterestEstimate(
+  principal: number,
+  annualRate: number,
+  startedAt: Date,
+  firstDue: Date | null,
+  frequency: LoanFrequency,
+): number {
+  if (!firstDue || !(principal > 0)) return 0;
+  return dailyInterest(
+    principal,
+    annualRate,
+    startedAt,
+    advanceByCycle(new Date(firstDue), frequency, -1),
+  );
+}
+
 /** The slice a loan repays each instalment when none was given: principal ÷ tenure, rounded up. */
 export function defaultPrincipalInstalment(
   principal: number,

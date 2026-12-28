@@ -22,6 +22,7 @@ import {
   defaultPrincipalInstalment,
   equalPrincipalSchedule,
   loanTotals,
+  preEmiInterestEstimate,
   monthsPerCycle,
   scheduleTotals,
   type LoanFrequency,
@@ -223,6 +224,12 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
   const [principalInstalment, setPrincipalInstalment] = useState(
     numStr(editingLoan?.principalInstalment),
   );
+  // A new equal-principal loan whose EMIs begin later: the lender adds the
+  // interest of the time before them to the loan, so its schedule opens on
+  // more than the principal. Ticked, that interest — as typed, else estimated
+  // — is added to the balance the loan starts with.
+  const [addPreEmiInterest, setAddPreEmiInterest] = useState(false);
+  const [preEmiInterest, setPreEmiInterest] = useState("");
   const [interestCadence, setInterestCadence] = useState<LoanInterestCadence | "">(
     editingLoan?.interestCadence ?? (isLent ? "MONTHLY" : ""),
   );
@@ -409,8 +416,31 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
   // Equal principal: what is being repaid (the balance when the loan is
   // already running, else the principal), the slice per instalment — as typed,
   // or the balance spread over the tenure — and the dated schedule that makes.
+  //
+  // Interest added before the first EMI is offered only on a new loan entered
+  // from its start: a running loan states its balance outright ("Current
+  // outstanding"), and so does an edit.
+  const offersPreEmiInterest = equalPrincipal && !editing && !isExisting;
+  const preEmiEstimate =
+    offersPreEmiInterest && startedAt
+      ? preEmiInterestEstimate(
+          Number(principal) || 0,
+          Number(interestRate) || 0,
+          new Date(startedAt),
+          firstDue ? new Date(firstDue) : null,
+          frequency,
+        )
+      : 0;
+  const preEmiAdded =
+    offersPreEmiInterest && addPreEmiInterest
+      ? preEmiInterest !== ""
+        ? Math.max(0, Number(preEmiInterest) || 0)
+        : preEmiEstimate
+      : 0;
   const epBalance =
-    (editing || isExisting) && outstanding !== "" ? Number(outstanding) : Number(principal);
+    (editing || isExisting) && outstanding !== ""
+      ? Number(outstanding)
+      : Number(principal) + preEmiAdded;
   const epDefaultSlice = equalPrincipal
     ? defaultPrincipalInstalment(epBalance, tenure ? Number(tenure) : null)
     : null;
@@ -535,14 +565,18 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
     try {
       // Edit mode always sends outstanding (so the user can correct it
       // independently of principal). Create mode only sends it when the
-      // user ticked "isExisting" and typed a value.
+      // user ticked "isExisting" and typed a value — or when interest is
+      // added before the first EMI, where the loan starts above its principal
+      // while the disbursement stays the principal.
       const outstandingPayload = editing
         ? outstanding !== ""
           ? Number(outstanding)
           : principalNum
         : isExisting && outstanding !== ""
           ? Number(outstanding)
-          : undefined;
+          : preEmiAdded > 0
+            ? Math.round((principalNum + preEmiAdded) * 100) / 100
+            : undefined;
 
       // For HAND_FORMAL the server resolves the canonical name from the picked
       // contact, but the validator still requires a non-empty string — fall
@@ -1036,9 +1070,13 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
               <>
                 EMIs begin on {formatDate(firstDue)}, not one{" "}
                 {tenureUnit.replace(/s$/, "")} after the start, and the tenure
-                counts instalments from there. Interest for the time before it
-                is not added to the loan here. The last EMI date and the tenure
-                follow each other.{" "}
+                counts instalments from there.{" "}
+                {preEmiAdded > 0
+                  ? `${formatINR(preEmiAdded)} of interest for the time before it is added to the loan.`
+                  : offersPreEmiInterest
+                    ? "Interest for the time before it is added to the loan only when you tick the box below."
+                    : "Interest for the time before it is not added to the loan here."}{" "}
+                The last EMI date and the tenure follow each other.{" "}
                 <button
                   type="button"
                   onClick={() => setFirstDueDate("")}
@@ -1246,6 +1284,47 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
                 )}
               </div>
             </div>
+          )}
+        </div>
+      )}
+
+      {offersPreEmiInterest && (
+        <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3">
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={addPreEmiInterest}
+              onChange={(e) => setAddPreEmiInterest(e.target.checked)}
+            />
+            <span className="text-sm">
+              Interest is added to the loan before the first EMI
+            </span>
+          </label>
+          {addPreEmiInterest ? (
+            <label className="block">
+              <span className="text-xs font-medium">Interest added (₹)</span>
+              <AmountInput
+                value={preEmiInterest}
+                onChange={setPreEmiInterest}
+                placeholder={preEmiEstimate > 0 ? String(preEmiEstimate) : "0"}
+              />
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                Take it from the bank&apos;s schedule: the balance its first EMI
+                starts from, less the principal.{" "}
+                {preEmiEstimate > 0
+                  ? `Left blank, ${formatINR(preEmiEstimate)} is used: ${Number(interestRate) || 0}% on the principal from the start date until the first EMI's ${tenureUnit.replace(/s$/, "")} begins. `
+                  : ""}
+                {Number(principal) > 0 && preEmiAdded > 0
+                  ? `The EMIs are worked on ${formatINR(epBalance)}.`
+                  : ""}
+              </p>
+            </label>
+          ) : (
+            <p className="text-[11px] text-muted-foreground">
+              Tick this when the EMIs begin later and the bank adds the interest
+              of the time before them to the loan, so its schedule starts from
+              more than the principal.
+            </p>
           )}
         </div>
       )}
@@ -1550,8 +1629,18 @@ export const LoanForm = forwardRef<LoanFormHandle, LoanFormProps>(function LoanF
                   <span className="tabular-nums">{formatINR(disbursedAmount)}</span>
                 </div>
                 <p className="text-[10px] text-muted-foreground pt-1">
-                  Outstanding starts at the full principal — interest accrues on{" "}
-                  {formatINR(principalNum)}, not the disbursed amount.
+                  {preEmiAdded > 0 ? (
+                    <>
+                      Outstanding starts at {formatINR(principalNum + preEmiAdded)} —
+                      the principal plus {formatINR(preEmiAdded)} of interest added
+                      before the first EMI.
+                    </>
+                  ) : (
+                    <>
+                      Outstanding starts at the full principal — interest accrues on{" "}
+                      {formatINR(principalNum)}, not the disbursed amount.
+                    </>
+                  )}
                 </p>
               </div>
             )}

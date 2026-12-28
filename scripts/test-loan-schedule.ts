@@ -15,6 +15,7 @@ import {
   equalPrincipalInstalment,
   equalPrincipalSchedule,
   loanTotals,
+  preEmiInterestEstimate,
   scheduleFromFirstDue,
   scheduleTotals,
 } from "../src/lib/loan-math";
@@ -194,6 +195,15 @@ test("equal-principal interest runs on actual days over a 365-day year", () => {
   const z = equalPrincipalSchedule({ outstanding: 1000, annualRate: 0, principalInstalment: 300, frequency: "MONTHLY", firstDue: day("2027-01-10") });
   assert.deepEqual(z.map((r) => r.totalPaid), [300, 300, 300, 100]);
   assert.deepEqual(equalPrincipalSchedule({ outstanding: 1000, annualRate: 5, principalInstalment: 0, frequency: "MONTHLY", firstDue: day("2027-01-10") }), []);
+
+  // interest before the first instalment: start → one cycle before it
+  assert.equal(preEmiInterestEstimate(200000, 6.5, day("2026-10-15"), day("2027-05-22"), "MONTHLY"), Math.round((200000 * 0.065 * 189) / 365));
+  assert.equal(preEmiInterestEstimate(200000, 6.5, day("2026-10-15"), day("2027-05-22"), "MONTHLY"), 6732);
+  // no moratorium, no first date, no principal: nothing to add
+  assert.equal(preEmiInterestEstimate(200000, 6.5, day("2026-10-15"), day("2026-11-15"), "MONTHLY"), 0);
+  assert.equal(preEmiInterestEstimate(200000, 6.5, day("2026-10-15"), null, "MONTHLY"), 0);
+  assert.equal(preEmiInterestEstimate(0, 6.5, day("2026-10-15"), day("2027-05-22"), "MONTHLY"), 0);
+  assert.equal(preEmiInterestEstimate(200000, 0, day("2026-10-15"), day("2027-05-22"), "MONTHLY"), 0);
 
   assert.equal(defaultPrincipalInstalment(206446, 114), 1811);
   assert.equal(defaultPrincipalInstalment(200000, 114), 1755);
