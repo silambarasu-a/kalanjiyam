@@ -47,6 +47,7 @@ test("bank dates", () => {
   assert.equal(parseBankDate("22 Nov, 2026"), "2026-11-22");
   assert.equal(parseBankDate("Nov 09, 2026"), "2026-11-09");
   assert.equal(parseBankDate("15-Nov-2026"), "2026-11-15");
+  assert.equal(parseBankDate("2026-12-04"), "2026-12-04");
   assert.equal(parseBankDate("31-13-2026"), null);
 });
 
@@ -166,6 +167,38 @@ test("City Union fund transfer", () => {
     "Transaction Details :\nFrom Account Number\nSB-500100009999XXX of TEST USER\nTo Account Number\n058000000000XXX of Mr. TEST PAYEE\nAmount\nRs. 1300.00\nReference No.\n316400001\nRemarks\nnull\nDate\n03/11/2026 \n",
   );
   assert.deepEqual([p.last4, p.amount, p.counterparty, p.reference, p.occurredOn], ["9999", 1300, "Mr. TEST PAYEE", "316400001", "2026-11-03"]);
+});
+
+test("City Union fund transfer with the remark left empty or filled in", () => {
+  const body = (remarks: string) =>
+    `Your Request for Online Fund Transfer is effected successfully .\n\nTransaction Details :\n\nFrom Account Number\nSB-500100009999XXX of TEST USER\nTo Account Number\n058000000000XXX of Mr. TEST PAYEE\nAmount\nRs. 14500.00\nReference No.\n640800001\nRemarks\n${remarks}\nDate\n25/12/2026 \n\n\nWith Warm Regards,\n\nNet Banking Admin,\n`;
+  const empty = tx("noreply@cityunionbank.in", body(""));
+  assert.deepEqual(
+    [empty.last4, empty.direction, empty.amount, empty.counterparty, empty.reference, empty.occurredOn, empty.channel],
+    ["9999", "DEBIT", 14500, "Mr. TEST PAYEE", "640800001", "2026-12-25", "NETBANKING"],
+  );
+  const filled = tx("noreply@cityunionbank.in", body("house rent"));
+  assert.deepEqual([filled.amount, filled.counterparty, filled.occurredOn], [14500, "Mr. TEST PAYEE · house rent", "2026-12-25"]);
+});
+
+test("City Union NEFT payment", () => {
+  const p = tx(
+    "noreply@cityunionbank.in",
+    "Dear Customer,\nRef : CITY UNION BANK ONLINE NEFT FUND TRANSFER - CONFIRMATION ( Bank Customer ID: 0000XXX )\n\nYour Request for NEFT Payment is effected successfully .\n\nBeneficiary Details : \n\nName\nTEST PAYEE\nAccount Number\nXXXX111\nBank Name\nHDFC BANK\nBranch Name\nTEST BRANCH ROAD\n\n\nTransaction Details : \n\nFrom Account Number\nXXXX999\nAmount\nRs. 500000.00\nCommission\nRs. 0.00\nGST Charges\nRs. 0.00\nUTR No\nCIUBH00000000001\nDate and Time\n2026-12-04\n\n\nWith Warm Regards,\n",
+    "Your  NEFT transaction is effected",
+  );
+  assert.deepEqual(
+    [p.bank, p.instrument, p.last4, p.direction, p.amount, p.occurredOn, p.counterparty, p.reference, p.channel],
+    ["CUB", "ACCOUNT", "999", "DEBIT", 500000, "2026-12-04", "TEST PAYEE", "CIUBH00000000001", "NEFT"],
+  );
+});
+
+test("a City Union confirmation in a layout no rule knows is shown, not set aside", () => {
+  assert.equal(
+    kindOf("noreply@cityunionbank.in", "Your Request for Online Fund Transfer is effected successfully .\nAmount\nRs. 900.00\nMode\nSomething new\n"),
+    "UNKNOWN",
+  );
+  assert.equal(kindOf("noreply@cityunionbank.in", "Account Statement for October 2026 is attached. Closing balance Rs. 1,000.00"), "IGNORED");
 });
 
 test("unknown formats and other senders", () => {

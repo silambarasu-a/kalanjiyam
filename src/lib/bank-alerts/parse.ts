@@ -98,11 +98,14 @@ function ymd(y: number, m: number, d: number): string | null {
 /**
  * Parse the date formats these banks use: 25-11-26, 18/11/26, 21-11-2026,
  * 05/11/2026, "22 Nov, 2026", "Nov 10, 2026", "15-Nov-2026". All are
- * day-first; the banks are Indian.
+ * day-first; the banks are Indian. A four-digit year in front (2026-12-04)
+ * is the one year-first form.
  */
 export function parseBankDate(raw: string): string | null {
   const s = raw.trim();
-  let m = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (m) return ymd(Number(m[1]), Number(m[2]), Number(m[3]));
+  m = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
   if (m) return ymd(Number(m[3]), Number(m[2]), Number(m[1]));
   m = s.match(/^(\d{1,2})[-\s]([A-Za-z]{3})[a-z]*[-,\s]+(\d{4})$/);
   if (m && MONTHS[m[2].toLowerCase()]) return ymd(Number(m[3]), MONTHS[m[2].toLowerCase()], Number(m[1]));
@@ -451,9 +454,11 @@ const RULES: Rule[] = [
   {
     // "From Account Number SB-500101011323XXX of NAME To Account Number
     //  0580…XXX of Mr. X Amount Rs. 1300.00 Reference No. 3164… Remarks null Date 03/11/2026"
+    // A transfer made without a remark says "Remarks null" or leaves the
+    // value out altogether ("… Reference No. 6408… Remarks Date 25/12/2026").
     bank: "CUB",
     re: new RegExp(
-      `From Account Number \\S*?(\\d{2,4})X* of .+? To Account Number \\S+ of (.+?) Amount ${AMT} Reference No\\.? (\\S+)(?: Remarks (.+?))? Date ([\\d/-]+)`,
+      `From Account Number \\S*?(\\d{2,4})X* of .+? To Account Number \\S+ of (.+?) Amount ${AMT} Reference No\\.? (\\S+)(?: Remarks(?: (.+?))?)? Date ([\\d/-]+)`,
       "i",
     ),
     build: (m) => ({
@@ -467,6 +472,27 @@ const RULES: Rule[] = [
       ),
       reference: m[4],
       channel: "NETBANKING",
+    }),
+  },
+  {
+    // "Your Request for NEFT Payment is effected successfully . Beneficiary
+    //  Details : Name X Account Number XXXX790 Bank Name HDFC BANK Branch Name …
+    //  Transaction Details : From Account Number XXXX338 Amount Rs. 500000.00
+    //  Commission Rs. 0.00 GST Charges Rs. 0.00 UTR No CIUB… Date and Time 2026-12-04"
+    bank: "CUB",
+    re: new RegExp(
+      `Request for (NEFT|RTGS|IMPS) Payment is effected successfully .*?Beneficiary Details : Name (.+?) Account Number \\S+ .*?From Account Number X*(\\d{2,4}) Amount ${AMT}`,
+      "i",
+    ),
+    build: (m, text) => ({
+      instrument: "ACCOUNT",
+      last4: m[3],
+      direction: "DEBIT",
+      amount: parseAmount(m[4]),
+      occurredOn: parseBankDate(after(text, /Date and Time\s*([\d/-]+)/i) ?? ""),
+      counterparty: cleanParty(m[2]),
+      reference: after(text, /UTR No\.?:?\s*([A-Z0-9]+)/i),
+      channel: m[1].toUpperCase() as Channel,
     }),
   },
 ];
@@ -489,7 +515,10 @@ const IGNORE_RULES: Array<{ re: RegExp; reason: string }> = [
 ];
 
 const MONEY_HINT = /(?:Rs\.?|INR|₹)\s?[\d,]+(?:\.\d+)?/i;
-const MOVE_HINT = /\b(debited|credited|spent|withdrawn|deducted|paid|used for a transaction)\b/i;
+// City Union words its confirmations "Fund Transfer is effected successfully",
+// with none of the usual verbs — without "effected" a changed layout of
+// those was set aside as "not a transaction" instead of being shown.
+const MOVE_HINT = /\b(debited|credited|spent|withdrawn|deducted|paid|used for a transaction|effected)\b/i;
 
 export function parseAlert(email: AlertEmail): ParsedAlert {
   const bank = bankFromSender(email.sender);

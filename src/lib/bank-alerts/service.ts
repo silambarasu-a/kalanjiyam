@@ -646,8 +646,9 @@ async function rereadAlert(
   const parsed = parseAlert(msg);
   if (parsed.kind !== "TRANSACTION") return null;
   const shown = seen.status === BankAlertStatus.PENDING || seen.status === BankAlertStatus.DUPLICATE;
+  // Already carries these figures: shown as it should be, or the bank's
+  // second copy of a confirmation, set aside with them (see findTwin).
   if (
-    shown &&
     seen.amount != null &&
     Number(seen.amount) === parsed.amount &&
     seen.direction === parsed.direction &&
@@ -656,8 +657,40 @@ async function rereadAlert(
   ) {
     return null;
   }
-  const r = await storeAlert(conn, actor, msg, parsed, seen.id);
+  const r = await storeAlert(conn, actor, msg, parsed, { id: seen.id, shown });
   return { ...r, reread: true };
+}
+
+const TWIN_WINDOW_MS = 3 * 86_400_000;
+
+/**
+ * Another email of the same bank reporting this very movement: same source,
+ * reference, amount and direction, under a different Message-ID. City Union
+ * mails each transfer confirmation twice, seconds apart; one alert is
+ * enough. Copies already set aside don't count, so the first one stands.
+ */
+async function findTwin(
+  connectionId: string,
+  msg: IngestMessage,
+  parsed: ParsedTransaction,
+  exceptId?: string,
+): Promise<{ id: string } | null> {
+  if (!parsed.reference) return null;
+  const at = new Date(msg.receivedAt).getTime();
+  return prisma.bankAlert.findFirst({
+    where: {
+      connectionId,
+      messageId: { not: msg.messageId },
+      ...(exceptId ? { id: { not: exceptId } } : {}),
+      status: { not: BankAlertStatus.IGNORED },
+      sourceKey: sourceKeyOf(parsed),
+      reference: parsed.reference,
+      amount: parsed.amount,
+      direction: parsed.direction,
+      receivedAt: { gte: new Date(at - TWIN_WINDOW_MS), lte: new Date(at + TWIN_WINDOW_MS) },
+    },
+    select: { id: true },
+  });
 }
 
 async function storeAlert(
@@ -665,8 +698,11 @@ async function storeAlert(
   actor: Actor,
   msg: IngestMessage,
   parsed: ReturnType<typeof parseAlert>,
-  /** Rewrite this alert instead of creating one (see rereadAlert). */
-  rewriteId?: string,
+  /**
+   * Rewrite this alert instead of creating one (see rereadAlert). `shown`:
+   * it is on Telegram as an alert to act on.
+   */
+  rewrite?: { id: string; shown: boolean },
 ): Promise<IngestResult> {
   const base = {
     workspaceId: conn.workspaceId,
@@ -701,13 +737,18 @@ async function storeAlert(
   }
 
   const target = await resolveSource(conn.id, actor, parsed);
-  const duplicate = target ? await findDuplicate(conn.workspaceId, target, parsed) : null;
+  // An alert already on Telegram stays there, with its new figures.
+  const twin = rewrite?.shown ? null : await findTwin(conn.id, msg, parsed, rewrite?.id);
+  const duplicate = !twin && target ? await findDuplicate(conn.workspaceId, target, parsed) : null;
   const options = target ? [] : (await sourceOptionsFor(actor, parsed.instrument)).map((o) => o.key);
+  // The figures are kept on a second copy too, so the Bank alerts page
+  // shows what it was and "It's a transaction" can bring it back.
+  const note = twin ? `Second copy of an alert already shown (reference ${parsed.reference})` : duplicate;
 
   const data = {
     ...base,
-    status: duplicate ? BankAlertStatus.DUPLICATE : BankAlertStatus.PENDING,
-    note: duplicate,
+    status: twin ? BankAlertStatus.IGNORED : duplicate ? BankAlertStatus.DUPLICATE : BankAlertStatus.PENDING,
+    note,
     excerpt: parsed.excerpt.slice(0, 600),
     bank: parsed.bank,
     instrument: parsed.instrument,
@@ -724,21 +765,22 @@ async function storeAlert(
     cardId: target?.cardId ?? null,
     sourceOptions: options,
   };
-  const row = rewriteId
+  const row = rewrite
     ? await prisma.bankAlert.update({
-        where: { id: rewriteId },
+        where: { id: rewrite.id },
         data: { ...data, categoryOptions: [], details: Prisma.DbNull, skipReason: null, resolvedAt: null, transactionId: null },
       })
     : await prisma.bankAlert.create({ data });
+  if (twin) return { messageId: msg.messageId, status: row.status, alertId: row.id, note: note ?? undefined };
   try {
     // A rewritten alert gets a fresh message: an edit of one already read
     // would go unnoticed.
-    await pushAlert(row.id, { forceNew: !!rewriteId });
+    await pushAlert(row.id, { forceNew: !!rewrite });
   } catch (e) {
     // The alert is safe in the DB; /pending or the Settings page resends it.
     console.warn("[bank-alerts] telegram send failed", e);
   }
-  return { messageId: msg.messageId, status: row.status, alertId: row.id, note: duplicate ?? undefined };
+  return { messageId: msg.messageId, status: row.status, alertId: row.id, note: note ?? undefined };
 }
 
 // ── recording ────────────────────────────────────────────────────────────
